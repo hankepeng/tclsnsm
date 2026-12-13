@@ -1,10 +1,10 @@
-﻿#!/bin/bash
+#!/bin/bash
 # =============================================================================
 # tclsnsm — Tencent Cloud Lighthouse Server Network Speed Monitoring
 #            腾讯云轻量应用服务器 网速监控 / 限速检测工具
 #
 # 功能:
-#   1. 一键测速: 腾讯镜像(内网基线) / 国内公共镜像 / Cloudflare 境外 / 推特-Fastly / 上传
+#   1. 一键测速: 腾讯镜像(内网基线) / 国内公共镜像 / Cloudflare / YouTube(Google) / 推特-Fastly / 上传
 #   2. 自动判定是否被腾讯云官方限速(公网限速 ≠ 内网限速)
 #   3. 判定到推特(Fastly)的实际下行能力, 并记录样本大小, 预判"刷推/看视频会不会卡"
 #   4. 按分钟间隔自动测速(cron), 默认 60 分钟, 任意 5~1440 分钟可靠
@@ -27,10 +27,10 @@
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 1.2.5
+# 版本: 1.3.0
 # =============================================================================
 
-VERSION="1.2.5"
+VERSION="1.3.0"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -44,11 +44,14 @@ WORK="/var/tmp/tclsnsm"
 T_TX="${T_TX:-https://mirrors.cloud.tencent.com/ubuntu/ls-lR.gz}"
 T_CN="${T_CN:-https://mirrors.tuna.tsinghua.edu.cn/debian/ls-lR.gz}"
 T_OS="${T_OS:-https://speed.cloudflare.com/__down?bytes=50000000}"
+T_YT="${T_YT:-https://dl.google.com/dl/android/studio/ide-zips/2023.3.1.18/android-studio-2023.3.1.18-linux.tar.gz}"
+T_YT2="${T_YT2:-https://dl.google.com/go/go1.21.5.linux-amd64.tar.gz}"
 T_FASTLY="${T_FASTLY:-https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js}"
 T_FASTLY2="${T_FASTLY2:-https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/build/three.module.js}"
 T_UP="${T_UP:-https://speed.cloudflare.com/__up}"
 
 # 升级源(可用环境变量覆盖)
+PROJECT_URL="${PROJECT_URL:-https://github.com/hankepeng/tclsnsm}"
 UPGRADE_URL="${UPGRADE_URL:-https://raw.githubusercontent.com/hankepeng/tclsnsm/main/tclsnsm.sh}"
 UPGRADE_MIRRORS=" https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/"
 
@@ -107,33 +110,47 @@ EOF
 }
 
 hist_header() {
-  printf '%s\n' "#时间	模式	腾讯镜像(Mbps)	国内镜像(Mbps)	境外(Mbps)	推特(Fastly)	上传(Mbps)	推特样本(MB)	推特耗时(s)	判定"
+  printf '%s\n' "#时间	位置	腾讯镜像(Mbps)	国内镜像(Mbps)	Cloudflare(Mbps)	YouTube(Mbps)	推特(Fastly)	上传(Mbps)	推特样本(MB)	推特耗时(s)	判定"
 }
 
-# 历史格式迁移: 7列(1.0.x) / 8列(1.1.x) -> 10列(1.2.0+)
+# 历史格式迁移: 7列(1.0.x) / 8列(1.1.x) / 10列(1.2.x) -> 11列(1.3.0+, 新增 YouTube)
 migrate_hist() {
   local hdr ncol
   hdr=$(head -1 "$HIST" 2>/dev/null)
   if [ -z "$hdr" ]; then hist_header > "$HIST"; return 0; fi
 
+  # 已是最新 11 列格式：只做位置中文化
   case "$hdr" in
-    *推特样本*) normalize_modes; return 0 ;;
+    *YouTube*) normalize_modes; return 0 ;;
   esac
 
   ncol=$(printf '%s' "$hdr" | awk -F'\t' '{print NF}')
-  if [ "$ncol" = "8" ]; then
-    awk -F'\t' -v OFS='\t' '
-      /^#/ {print "#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","境外(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
-      NF>=8 {print $1,mode($2),$3,$4,$5,$6,$7,"-","-",$8}
-      function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
-    ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
-  else
-    awk -F'\t' -v OFS='\t' '
-      /^#/ {print "#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","境外(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
-      NF>=7 {print $1,mode($2),$3,$4,$5,"-",$6,"-","-",$7}
-      function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
-    ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
-  fi
+  case "$ncol" in
+    10)
+      # 1.2.x: 在 Cloudflare 后插入 YouTube 列
+      awk -F'\t' -v OFS='\t' '
+        /^#/ {print "#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","Cloudflare(Mbps)","YouTube(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
+        NF>=10 {print $1,mode($2),$3,$4,$5,"-",$6,$7,$8,$9,$10}
+        function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
+      ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
+      ;;
+    8)
+      # 1.1.x
+      awk -F'\t' -v OFS='\t' '
+        /^#/ {print "#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","Cloudflare(Mbps)","YouTube(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
+        NF>=8 {print $1,mode($2),$3,$4,$5,"-",$6,$7,"-","-",$8}
+        function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
+      ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
+      ;;
+    *)
+      # 1.0.x (7 列: 时间/位置/腾讯/国内/推特/上传/判定)
+      awk -F'\t' -v OFS='\t' '
+        /^#/ {print "#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","Cloudflare(Mbps)","YouTube(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
+        NF>=7 {print $1,mode($2),$3,$4,"-","-",$5,$6,"-","-",$7}
+        function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
+      ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
+      ;;
+  esac
   normalize_modes
 }
 
@@ -179,7 +196,7 @@ is_overseas() { [ "$MODE" = "境外" ]; }
 # 成功条件: HTTP 200/206 且 收到字节 >= MIN_BYTES
 dl_speed() {
   local url=$1 tmo=${2:-20} out bps size http mbps
-  out=$(curl -A "$UA" -o /dev/null -s --connect-timeout 8 --max-time "$tmo" \
+  out=$(curl -A "$UA" -o /dev/null -s -L --max-redirs 3 --connect-timeout 8 --max-time "$tmo" \
         -w '%{speed_download} %{size_download} %{http_code}' "$url" 2>/dev/null) || true
   [ -z "$out" ] && return 1
   bps=$(printf '%s' "$out" | awk '{print $1}')
@@ -195,7 +212,7 @@ dl_speed() {
 # dl_speed3 <url> [秒] -> 输出 "Mbps 字节 秒"，失败返回 1（供推特多轮累计用）
 dl_speed3() {
   local url=$1 tmo=${2:-25} out bps size http tsec mbps
-  out=$(curl -A "$UA" -o /dev/null -s --connect-timeout 8 --max-time "$tmo" \
+  out=$(curl -A "$UA" -o /dev/null -s -L --max-redirs 3 --connect-timeout 8 --max-time "$tmo" \
         -w '%{speed_download} %{size_download} %{http_code} %{time_total}' "$url" 2>/dev/null) || true
   [ -z "$out" ] && return 1
   bps=$(printf '%s' "$out" | awk '{print $1}')
@@ -292,23 +309,28 @@ verdict() {
 run_once() {
   load_conf
   local quiet=${1:-0} withup=${2:-$ENABLE_UPLOAD}
-  local tx cn os fs up v now fsline fsmb fss fs_v
+  local tx cn os yt fs up v now fsline fsmb fss fs_v
 
   [ "$quiet" = "0" ] && title "开始测速（位置: $MODE）"
 
-  [ "$quiet" = "0" ] && say "1/5 腾讯镜像（内网基线）..."
+  [ "$quiet" = "0" ] && say "1/6 腾讯镜像（内网基线）..."
   tx=$(dl_retry "$T_TX" 25)
   [ "$quiet" = "0" ] && { [ -n "$tx" ] && ok "腾讯镜像: ${tx} Mbps" || warn "腾讯镜像: 失败"; }
 
-  [ "$quiet" = "0" ] && say "2/5 国内公共镜像..."
+  [ "$quiet" = "0" ] && say "2/6 国内公共镜像..."
   cn=$(dl_retry "$T_CN" 25)
   [ "$quiet" = "0" ] && { [ -n "$cn" ] && ok "国内镜像: ${cn} Mbps" || warn "国内镜像: 失败"; }
 
-  [ "$quiet" = "0" ] && say "3/5 境外（Cloudflare）..."
+  [ "$quiet" = "0" ] && say "3/6 Cloudflare..."
   os=$(dl_retry "$T_OS" 20)
-  [ "$quiet" = "0" ] && { [ -n "$os" ] && ok "境外: ${os} Mbps" || warn "境外: 失败"; }
+  [ "$quiet" = "0" ] && { [ -n "$os" ] && ok "Cloudflare: ${os} Mbps" || warn "Cloudflare: 失败"; }
 
-  [ "$quiet" = "0" ] && say "4/5 推特（Fastly CDN，自动多轮累计）..."
+  [ "$quiet" = "0" ] && say "4/6 YouTube（Google 视频 CDN）..."
+  yt=$(dl_retry "$T_YT" 20)
+  [ -z "$yt" ] && yt=$(dl_retry "$T_YT2" 20)
+  [ "$quiet" = "0" ] && { [ -n "$yt" ] && ok "YouTube: ${yt} Mbps" || warn "YouTube: 失败（Google 线路不可达）"; }
+
+  [ "$quiet" = "0" ] && say "5/6 推特（Fastly CDN，自动多轮累计）..."
   fsline=$(fastly_speed)
   if [ -n "$fsline" ]; then
     fs_v=$(printf '%s' "$fsline" | awk '{print $1}')
@@ -328,22 +350,25 @@ run_once() {
 
   up="-"
   if [ "$withup" = "1" ]; then
-    [ "$quiet" = "0" ] && say "5/5 上传测试（10MB）..."
+    [ "$quiet" = "0" ] && say "6/6 上传测试（10MB）..."
     up=$(up_speed) || up="-"
     if [ "$quiet" = "0" ]; then
       [ "$up" = "-" ] && warn "上传: 不可用（记为 -，不参与统计）" || ok "上传: ${up} Mbps"
     fi
+  elif [ "$quiet" = "0" ]; then
+    say "6/6 上传测试: 本次跳过（菜单 8 开启，或选菜单 2 测上传）"
   fi
 
   [ -z "$tx" ] && tx="-"
   [ -z "$cn" ] && cn="-"
+  [ -z "$yt" ] && yt="-"
   [ -z "$os" ] && os="-"
   [ -z "$fs_v" ] && fs_v="-"
   v=$(verdict "$tx" "$cn" "$os" "$fs_v")
   now=$(date '+%Y-%m-%d %H:%M:%S')
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$now" "$MODE" "$tx" "$cn" "$os" "$fs_v" "$up" "$fsmb" "$fss" "$v" >> "$HIST"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$now" "$MODE" "$tx" "$cn" "$os" "$yt" "$fs_v" "$up" "$fsmb" "$fss" "$v" >> "$HIST"
 
   if [ "$quiet" = "0" ]; then
     printf '\n%s\n' "${B}结论: ${v}${R}"
@@ -366,19 +391,24 @@ show_history() {
     warn "暂无记录，先执行一次测速（菜单 1 或 2）"
     return
   fi
-  printf '%s\n' "${B}时间                 位置   腾讯     国内     境外     推特    上传    样本   耗时   判定${R}"
+  # 表头与数据行使用同一套宽度：中文字符占 2 个显示列，故表头中文列宽减 2 才能对齐
+  printf '%s' "${B}"
+  printf '%-17s %-4s %-10s %-7s %-5s %-6s %-6s %-5s %-4s %-4s %s\n' \
+    "时间" "位置" "Cloudflare" "YouTube" "推特" "腾讯" "国内" "上传" "样本" "耗时" "判定"
+  printf '%s' "${R}"
   grep -v '^#' "$HIST" | tail -n "$n" | awk -F'\t' '{
-    for(i=1;i<=10;i++) if($i=="") $i="-";
-    printf "%-20s %-8s %-8s %-8s %-8s %-7s %-7s %-6s %-6s %s\n", $1,$2,$3,$4,$5,$6,$7,$8,$9,$10
+    for(i=1;i<=11;i++) if($i=="") $i="-";
+    printf "%-19s %-4s %-10s %-7s %-7s %-8s %-8s %-7s %-6s %-6s %s\n",
+      $1,$2,$5,$6,$7,$3,$4,$8,$9,$10,$11
   }'
   say ""
   grep -v '^#' "$HIST" | tail -n "$n" | awk -F'\t' '
     function isnum(x){return x ~ /^[0-9.]+$/}
     {if(isnum($3)){t++;ts+=$3} if(isnum($4)){c++;cs+=$4}
-     if(isnum($5)){o++;os+=$5} if(isnum($6)){f++;fs+=$6}}
-    END{printf "均值: 腾讯 %s | 国内 %s | 境外 %s | 推特 %s Mbps\n",
-      (t?sprintf("%.2f",ts/t):"-"), (c?sprintf("%.2f",cs/c):"-"),
-      (o?sprintf("%.2f",os/o):"-"), (f?sprintf("%.2f",fs/f):"-")}'
+     if(isnum($5)){o++;os+=$5} if(isnum($6)){y++;ys+=$6} if(isnum($7)){f++;fs+=$7}}
+    END{printf "均值: Cloudflare %s | YouTube %s | 推特 %s | 腾讯 %s | 国内 %s Mbps\n",
+      (o?sprintf("%.2f",os/o):"-"), (y?sprintf("%.2f",ys/y):"-"), (f?sprintf("%.2f",fs/f):"-"),
+      (t?sprintf("%.2f",ts/t):"-"), (c?sprintf("%.2f",cs/c):"-")}'
 }
 
 clear_history() {
@@ -461,11 +491,12 @@ diag() {
   say "原理：腾讯云“无限流量”套餐超额后只限制【公网带宽】，【腾讯内网】不受影响。"
   say "      内网快 + 公网慢 = 官方限速；公网正常但推特慢 = 落地到 Fastly 的线路问题。"
   say ""
-  local tx cn os fsline fs up v fsmb fss
-  say "1/4 腾讯镜像（基线）..."; tx=$(dl_retry "$T_TX" 25)
-  say "2/4 国内公共镜像...";     cn=$(dl_retry "$T_CN" 25)
-  say "3/4 境外 Cloudflare...";  os=$(dl_retry "$T_OS" 20)
-  say "4/4 推特 Fastly...";      fsline=$(fastly_speed)
+  local tx cn os yt fsline fs up v fsmb fss
+  say "1/5 腾讯镜像（基线）..."; tx=$(dl_retry "$T_TX" 25)
+  say "2/5 国内公共镜像...";     cn=$(dl_retry "$T_CN" 25)
+  say "3/5 Cloudflare...";      os=$(dl_retry "$T_OS" 20)
+  say "4/5 YouTube（Google CDN）..."; yt=$(dl_retry "$T_YT" 20); [ -z "$yt" ] && yt=$(dl_retry "$T_YT2" 20)
+  say "5/5 推特 Fastly...";      fsline=$(fastly_speed)
   if [ -n "$fsline" ]; then
     fs=$(printf '%s' "$fsline" | awk '{print $1}')
     fsmb=$(printf '%s' "$fsline" | awk '{print $2}')
@@ -478,7 +509,8 @@ diag() {
   printf '%s\n' "${B}测速结果${R}"
   printf '  %-14s %s Mbps\n' "腾讯镜像:" "${tx:--}"
   printf '  %-14s %s Mbps\n' "国内镜像:" "${cn:--}"
-  printf '  %-14s %s Mbps\n' "境外:"     "${os:--}"
+  printf '  %-14s %s Mbps\n' "Cloudflare:" "${os:--}"
+  printf '  %-14s %s Mbps\n' "YouTube:"    "${yt:--}"
   printf '  %-14s %s Mbps（样本 %s MB / %s 秒）\n' "推特CDN:" "${fs:--}" "$fsmb" "$fss"
   printf '  %-14s %s Mbps\n' "上传:"     "$up"
   v=$(verdict "${tx:--}" "${cn:--}" "${os:--}" "${fs:--}")
@@ -491,12 +523,12 @@ diag() {
   esac
   say ""
   if is_overseas; then
-    say "参考阈值(境外): 内网 ≥100Mbps 正常；境外 <2Mbps 视为被限速；推特 <5Mbps 视为视频会卡。"
+    say "参考阈值(境外): 内网 ≥100Mbps 正常；Cloudflare <2Mbps 视为被限速；推特 <5Mbps 视为视频会卡。"
   else
     say "参考阈值(境内): 内网 ≥100Mbps 正常；公网 <2Mbps 视为被限速；推特 <5Mbps 视为视频会卡。"
   fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$MODE" \
-    "${tx:--}" "${cn:--}" "${os:--}" "${fs:--}" "$up" "${fsmb:--}" "${fss:--}" "$v" >> "$HIST"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$MODE" \
+    "${tx:--}" "${cn:--}" "${os:--}" "${yt:--}" "${fs:--}" "$up" "${fsmb:--}" "${fss:--}" "$v" >> "$HIST"
 }
 
 # ---------------- 菜单动作 ----------------
@@ -680,6 +712,7 @@ menu() {
     printf '\n%s\n' "${C}${B}┌────────────────────────────────────────────────┐${R}"
     printf '%s\n'   "${C}${B}│  腾讯云轻量服务器 网速监控 / 限速检测 v$VERSION  │${R}"
     printf '%s\n'   "${C}${B}└────────────────────────────────────────────────┘${R}"
+    printf '%s\n'   "  项目地址: ${C}${PROJECT_URL}${R}"
     printf '  %s\n' "位置: $MODE   自动测速: $(cron_enabled && echo "每 ${INTERVAL} 分钟" || echo 关闭)"
     say ""
     say "   1) 立即测速（下载，含推特 CDN）"
@@ -735,16 +768,23 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
   tclsnsm --help          显示本帮助
 
 位置模式:
-  境内  公网参照 = max(国内镜像, 境外)；轻度受限阈值 20Mbps
-  境外  公网参照 = 境外（回国镜像跨境慢不参与判定）；轻度受限阈值 10Mbps
+  境内  公网参照 = max(国内镜像, Cloudflare)；轻度受限阈值 20Mbps
+  境外  公网参照 = Cloudflare（回国镜像跨境慢不参与判定）；轻度受限阈值 10Mbps
 
 测速目标:
   腾讯镜像   $T_TX
   国内镜像   $T_CN
-  境外 CF    $T_OS
+  Cloudflare $T_OS
+  YouTube    $T_YT
+  YouTube备用 $T_YT2
   推特 CDN   $T_FASTLY
   备用 CDN   $T_FASTLY2
   上传       $T_UP
+
+YouTube 测速说明:
+  YouTube 视频地址(googlevideo.com)带签名, 无法直接固定 URL 下载,
+  因此改用 Google 官方下载 CDN(redirector.gvt1.com / dl.google.com) 衡量"到 Google 的线路质量",
+  可近似代表油管视频缓冲能力。
 
 推特测速说明:
   自动多轮下载并累加（至少 ${FASTLY_MIN_SECS} 秒样本），避免 TCP 慢启动造成低估；
