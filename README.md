@@ -34,17 +34,26 @@
 
 ## 为什么用 jsDelivr 测推特
 
-推特的图片/视频由 **Fastly** 分发（`pbs.twimg.com`、`video.twimg.com`），而 `cdn.jsdelivr.net` 同样跑在 Fastly 边缘上。因此：
+推特的图片/视频由 **Fastly** 分发（`pbs.twimg.com`、`video.twimg.com`），而 jsDelivr 的 `fastly.jsdelivr.net` 就跑在 Fastly 上。因此：
 
-- 它能在**不依赖具体视频地址**的情况下，稳定测出“本机到 Fastly 的下行能力”；
+- 它能在**不依赖具体视频地址**（视频 URL 带时效签名）的情况下，稳定测出“本机到 Fastly 的下行能力”；
 - 文件大小固定（约 3.4MB），可重复对比；
 - 主目标失败会自动切到备用 Fastly 目标（three.js）。
 
-需要注意：jsDelivr 是多 CDN 调度，通常命中 Fastly，但偶尔可能是其它 CDN，此时数值代表“到境外 CDN 的综合能力”。若你有自己托管在 Fastly 的大文件，可用环境变量替换：
+**记录值 = max(单流, 4 路并发合计)**，原因：
+
+| 测法 | 典型现象 | 说明 |
+|---|---|---|
+| 单流 | 可能是 4~5 Mbps | 单连接容易被边缘/路径限速，或受 TCP 慢启动影响，**严重低估** |
+| 4 路并发 | 可能是几百 Mbps | 播放器是分段多连接下载，更接近真实看视频能力 |
+
+两个数会同时显示在测速输出里，方便判断是“单连接慢”还是“链路真的差”。若你有自己托管在 Fastly 的大文件，可用环境变量替换：
 
 ```bash
 T_FASTLY=https://你的域名/bigfile.bin sudo tclsnsm test
 ```
+
+**为什么推特只有几 Mbps，手机刷视频却不卡？** 因为 X 的视频是 HLS 分段流，720p 只需 2~3 Mbps、1080p 约 5~8 Mbps，且播放器会预缓冲；单流读数低但多连接合计够用，就不会卡。
 
 ## 为什么用 dl.google.com 测 YouTube
 
