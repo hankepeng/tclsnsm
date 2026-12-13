@@ -1,4 +1,4 @@
-# tclsnsm
+﻿# tclsnsm
 
 > 腾讯云轻量应用服务器 网速监控 / 官方限速检测工具
 > Tencent Cloud Lighthouse Server Network Speed Monitoring
@@ -38,13 +38,13 @@
 
 ```bash
 # 方式一：直接下载运行
-curl -fsSL https://raw.githubusercontent.com/<owner>/tclsnsm/main/tclsnsm.sh -o tclsnsm.sh
+curl -fsSL https://raw.githubusercontent.com/hankepeng/tclsnsm/main/tclsnsm.sh -o tclsnsm.sh
 chmod +x tclsnsm.sh
 sudo ./tclsnsm.sh            # 进入菜单
 sudo ./tclsnsm.sh install    # 安装成全局命令 /usr/local/bin/tclsnsm
 
 # 方式二：git clone
-git clone https://github.com/<owner>/tclsnsm.git
+git clone https://github.com/hankepeng/tclsnsm.git
 cd tclsnsm && chmod +x tclsnsm.sh && sudo ./tclsnsm.sh install
 ```
 
