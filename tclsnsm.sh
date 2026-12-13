@@ -1,4 +1,4 @@
-#!/bin/bash
+﻿#!/bin/bash
 # =============================================================================
 # tclsnsm — Tencent Cloud Lighthouse Server Network Speed Monitoring
 #            腾讯云轻量应用服务器 网速监控 / 限速检测工具
@@ -20,17 +20,17 @@
 #   tclsnsm test         静默测速一次(供 cron 调用)
 #   tclsnsm tick         到期判断后测速(供 cron 每分钟唤醒)
 #   tclsnsm diag         限速诊断
-#   tclsnsm history [N]  查看最近 N 条记录(默认 20)
+#   tclsnsm history [N]  查看最近 N 条记录(默认 60)
 #   tclsnsm status       查看当前配置与定时任务
 #   tclsnsm enable|disable   开启/关闭自动测速
 #   tclsnsm --help       帮助
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 1.2.0
+# 版本: 1.2.2
 # =============================================================================
 
-VERSION="1.2.0"
+VERSION="1.2.2"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -47,6 +47,10 @@ T_OS="${T_OS:-https://speed.cloudflare.com/__down?bytes=50000000}"
 T_FASTLY="${T_FASTLY:-https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js}"
 T_FASTLY2="${T_FASTLY2:-https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/build/three.module.js}"
 T_UP="${T_UP:-https://speed.cloudflare.com/__up}"
+
+# 升级源(可用环境变量覆盖)
+UPGRADE_URL="${UPGRADE_URL:-https://raw.githubusercontent.com/hankepeng/tclsnsm/main/tclsnsm.sh}"
+UPGRADE_MIRRORS=" https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/"
 
 UA="Mozilla/5.0 (X11; Linux x86_64) tclsnsm/$VERSION"
 MIN_BYTES=80000          # 单目标最少字节, 低于视为失败
@@ -108,22 +112,41 @@ hist_header() {
 
 # 历史格式迁移: 7列(1.0.x) / 8列(1.1.x) -> 10列(1.2.0+)
 migrate_hist() {
-  local hdr
+  local hdr ncol
   hdr=$(head -1 "$HIST" 2>/dev/null)
-  case "$hdr" in *推特样本*) return 0 ;; esac
   if [ -z "$hdr" ]; then hist_header > "$HIST"; return 0; fi
 
-  if [ "$(printf '%s' "$hdr" | awk -F'\t' '{print NF}')" = "8" ]; then
+  case "$hdr" in
+    *推特样本*) normalize_modes; return 0 ;;
+  esac
+
+  ncol=$(printf '%s' "$hdr" | awk -F'\t' '{print NF}')
+  if [ "$ncol" = "8" ]; then
     awk -F'\t' -v OFS='\t' '
-      /^#/ {print "#时间","模式","腾讯镜像(Mbps)","国内镜像(Mbps)","境外(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
-      NF>=8 {print $1,$2,$3,$4,$5,$6,$7,"-","-",$8}
+      /^#/ {print "#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","境外(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
+      NF>=8 {print $1,mode($2),$3,$4,$5,$6,$7,"-","-",$8}
+      function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
     ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
   else
     awk -F'\t' -v OFS='\t' '
-      /^#/ {print "#时间","模式","腾讯镜像(Mbps)","国内镜像(Mbps)","境外(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
-      NF>=7 {print $1,$2,$3,$4,$5,"-",$6,"-","-",$7}
+      /^#/ {print "#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","境外(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
+      NF>=7 {print $1,mode($2),$3,$4,$5,"-",$6,"-","-",$7}
+      function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
     ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
   fi
+  normalize_modes
+}
+
+# 把历史中的 cn / overseas 统一改成中文
+normalize_modes() {
+  awk -F'\t' 'NF>=2 && ($2=="cn" || $2=="CN" || $2=="overseas" || $2=="oversea" || $2=="Overseas") {found=1; exit} END{exit !found}' "$HIST" 2>/dev/null || return 0
+  awk -F'\t' -v OFS='\t' '{
+    if (NF>=2) {
+      if ($2=="cn" || $2=="CN") $2="境内";
+      else if ($2=="overseas" || $2=="oversea" || $2=="Overseas") $2="境外";
+    }
+    print
+  }' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
 }
 
 load_conf() {
@@ -336,7 +359,7 @@ run_once() {
 hist_count() { grep -vc '^#' "$HIST" 2>/dev/null | head -1 || true; }
 
 show_history() {
-  local n=${1:-20}
+  local n=${1:-60}
   load_conf
   title "最近 $n 条测速记录"
   if [ "$(hist_count)" = "0" ]; then
@@ -346,7 +369,7 @@ show_history() {
   printf '%s\n' "${B}时间                 位置   腾讯     国内     境外     推特    上传    样本   耗时   判定${R}"
   grep -v '^#' "$HIST" | tail -n "$n" | awk -F'\t' '{
     for(i=1;i<=10;i++) if($i=="") $i="-";
-    printf "%-20s %-6s %-8s %-8s %-8s %-7s %-7s %-6s %-6s %s\n", $1,$2,$3,$4,$5,$6,$7,$8,$9,$10
+    printf "%-20s %-8s %-8s %-8s %-8s %-7s %-7s %-6s %-6s %s\n", $1,$2,$3,$4,$5,$6,$7,$8,$9,$10
   }'
   say ""
   grep -v '^#' "$HIST" | tail -n "$n" | awk -F'\t' '
@@ -554,6 +577,52 @@ do_install() {
   say "现在可以直接运行: sudo tclsnsm"
 }
 
+do_upgrade() {
+  need_root || return 1
+  need_curl || return 1
+  load_conf
+  title "检查并升级脚本"
+  local tmp got="" ver
+  tmp=$(mktemp) || { err "创建临时文件失败"; return 1; }
+  for m in $UPGRADE_MIRRORS; do
+    say "尝试: ${m}${UPGRADE_URL}"
+    if curl -fsSL --connect-timeout 10 --max-time 60 -A "$UA" -o "$tmp" "${m}${UPGRADE_URL}" 2>/dev/null \
+       && [ "$(stat -c%s "$tmp" 2>/dev/null || echo 0)" -gt 3000 ]; then
+      got=1; break
+    fi
+  done
+  if [ -z "$got" ]; then
+    err "下载失败（GitHub 与镜像均不可达），请稍后重试"
+    rm -f "$tmp"; return 1
+  fi
+  if ! bash -n "$tmp" 2>/dev/null; then
+    err "下载到的脚本语法校验失败，已放弃升级（原脚本未改动）"
+    rm -f "$tmp"; return 1
+  fi
+  ver=$(grep -m1 '^VERSION=' "$tmp" | cut -d'"' -f2)
+  say ""
+  case "$ver" in
+    "" ) ver="未知" ;;
+  esac
+  if [ "$ver" = "$VERSION" ]; then
+    ok "当前已是最新版本 v$VERSION"
+    rm -f "$tmp"; return 0
+  fi
+  # 防止把新版本降级成旧版本
+  if [ "$(printf '%s\n%s\n' "$VERSION" "$ver" | sort -V | tail -1)" = "$VERSION" ]; then
+    warn "远端版本 v$ver 低于当前 v$VERSION，已跳过（不做降级）"
+    rm -f "$tmp"; return 0
+  fi
+  ok "发现新版本: v$ver（当前 v$VERSION）"
+  install -m755 "$tmp" "$BIN" || { err "替换失败"; rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  ok "升级完成，配置与历史记录均已保留"
+  if cron_enabled; then
+    install_cron >/dev/null 2>&1 && ok "定时任务已同步刷新"
+  fi
+  say "请重新运行: sudo tclsnsm"
+}
+
 do_uninstall() {
   need_root || return 1
   printf '%s' "确认卸载(删除脚本/配置/历史)? (y/N) "; read -r a
@@ -572,32 +641,34 @@ menu() {
     printf '%s\n'   "${C}${B}└────────────────────────────────────────────────┘${R}"
     printf '  %s\n' "位置: $MODE   自动测速: $(cron_enabled && echo "每 ${INTERVAL} 分钟" || echo 关闭)"
     say ""
-    say "  1) 立即测速（下载，含推特 CDN）"
-    say "  2) 立即测速（下载 + 上传）"
-    say "  3) 限速诊断（推荐，判断是否被官方限速）"
-    say "  4) 查看历史记录"
-    say "  5) 设置自动测速间隔（当前 ${INTERVAL} 分钟）"
-    say "  6) 开启 / 关闭 自动测速"
-    say "  7) 设置服务器位置（境内 / 境外）"
-    say "  8) 开启 / 关闭 上传测试"
-    say "  9) 清空历史记录"
-    say "  s) 查看当前状态"
-    say "  u) 卸载"
-    say "  0) 退出"
+    say "   1) 立即测速（下载，含推特 CDN）"
+    say "   2) 立即测速（下载 + 上传）"
+    say "   3) 限速诊断（推荐，判断是否被官方限速）"
+    say "   4) 查看历史记录"
+    say "   5) 设置自动测速间隔（当前 ${INTERVAL} 分钟）"
+    say "   6) 开启 / 关闭 自动测速"
+    say "   7) 设置服务器位置（境内 / 境外）"
+    say "   8) 开启 / 关闭 上传测试"
+    say "   9) 清空历史记录"
+    say "  10) 查看当前状态"
+    say "  11) 检查并升级脚本"
+    say "  12) 卸载"
+    say "   0) 退出"
     printf '\n请输入选项: '
     read -r c || { say ""; exit 0; }
     case "$c" in
       1) run_once 0 0 ;;
       2) run_once 0 1 ;;
       3) diag ;;
-      4) printf '查看最近几条? (默认 20): '; read -r n; show_history "${n:-20}" ;;
+      4) printf '查看最近几条? (默认 60): '; read -r n; show_history "${n:-60}" ;;
       5) set_interval ;;
       6) if cron_enabled; then remove_cron; else install_cron; fi ;;
       7) set_mode ;;
       8) toggle_upload ;;
       9) clear_history ;;
-      s|S) status ;;
-      u|U) do_uninstall ;;
+      10) status ;;
+      11) do_upgrade ;;
+      12) do_uninstall ;;
       0|q|Q) say "再见"; exit 0 ;;
       *) err "无效选项" ;;
     esac
@@ -613,11 +684,12 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
   tclsnsm test            静默测速一次
   tclsnsm tick            到期判断后测速（cron 每分钟调用）
   tclsnsm diag            限速诊断（内网 / 公网 / 推特 CDN 对比）
-  tclsnsm history [N]     查看最近 N 条记录（默认 20）
+  tclsnsm history [N]     查看最近 N 条记录（默认 60）
   tclsnsm status          查看配置与定时任务
   tclsnsm enable          开启自动测速
   tclsnsm disable         关闭自动测速
-  tclsnsm install         安装到 $BIN
+  tclsnsm upgrade         检查并升级到最新版
+  tclsnsm install         安装到 /usr/local/bin/tclsnsm
   tclsnsm uninstall       卸载
   tclsnsm --help          显示本帮助
 
@@ -657,9 +729,10 @@ main() {
     enable)           load_conf; install_cron ;;
     disable)          load_conf; remove_cron ;;
     diag)             diag ;;
-    history)          load_conf; show_history "${2:-20}" ;;
+    history)          load_conf; show_history "${2:-60}" ;;
     status)           status ;;
     install|--install) do_install ;;
+    upgrade)          do_upgrade ;;
     uninstall)        do_uninstall ;;
     -h|--help|help)   usage ;;
     -v|--version)     echo "tclsnsm v$VERSION" ;;
