@@ -27,10 +27,10 @@
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 1.2.4
+# 版本: 1.2.5
 # =============================================================================
 
-VERSION="1.2.4"
+VERSION="1.2.5"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -636,17 +636,25 @@ do_upgrade() {
   fi
   ver=$best_ver
   say ""
-  if [ "$ver" = "$VERSION" ]; then
-    ok "当前已是最新版本 v$VERSION"
+  # 比较基准取"已安装的版本"，而不是当前运行的脚本版本（防止用临时脚本执行时误判）
+  local cur=$VERSION
+  if [ -f "$BIN" ]; then
+    local bv; bv=$(grep -m1 '^VERSION=' "$BIN" 2>/dev/null | cut -d'"' -f2)
+    case "$bv" in ''|*[!0-9.]*) : ;; *) cur=$bv ;; esac
+  fi
+  say "已安装版本: v$cur    远端最高版本: v$ver"
+  say ""
+  if [ "$ver" = "$cur" ]; then
+    ok "当前已是最新版本 v$cur"
     rm -f "$tmp"; return 0
   fi
-  if [ "$(printf '%s\n%s\n' "$VERSION" "$ver" | sort -V | tail -1)" = "$VERSION" ]; then
-    warn "已取到的最新远端版本为 v$ver，低于当前 v$VERSION，不做降级"
+  if [ "$(printf '%s\n%s\n' "$cur" "$ver" | sort -V | tail -1)" = "$cur" ]; then
+    warn "已取到的最新远端版本为 v$ver，低于已安装的 v$cur，不做降级"
     say "  说明: 通常不是 bug，而是 GitHub raw 或加速镜像仍在返回旧缓存（各边缘不同步）。"
     say "        新版本发布后一般需要 1~5 分钟才能全部刷新，可稍后重试。"
     rm -f "$tmp"; return 0
   fi
-  ok "发现新版本: v$ver（当前 v$VERSION）"
+  ok "发现新版本: v$ver（已安装 v$cur）"
   install -m755 "$tmp" "$BIN" || { err "替换失败"; rm -f "$tmp"; return 1; }
   rm -f "$tmp"
   ok "升级完成，配置与历史记录均已保留"
