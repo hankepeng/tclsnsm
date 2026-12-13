@@ -27,10 +27,10 @@
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 1.3.2
+# 版本: 1.3.3
 # =============================================================================
 
-VERSION="1.3.2"
+VERSION="1.3.3"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -391,24 +391,33 @@ show_history() {
     warn "暂无记录，先执行一次测速（菜单 1 或 2）"
     return
   fi
-  # 表头与数据行使用同一套宽度：中文字符占 2 个显示列，故表头中文列宽减 2 才能对齐
-  printf '%s' "${B}"
-  printf '%-17s %-4s %-10s %-7s %-5s %-6s %-6s %-5s %-4s %-4s %s\n' \
-    "时间" "位置" "Cloudflare" "YouTube" "推特" "腾讯" "国内" "上传" "样本" "耗时" "判定"
-  printf '%s' "${R}"
-  grep -v '^#' "$HIST" | tail -n "$n" | awk -F'\t' '{
-    for(i=1;i<=11;i++) if($i=="") $i="-";
-    printf "%-19s %-4s %-10s %-7s %-7s %-8s %-8s %-7s %-6s %-6s %s\n",
-      $1,$2,$5,$6,$7,$3,$4,$8,$9,$10,$11
-  }'
+  # 表头与数据行都在 awk 里按“显示宽度”补齐：中文必须按 2 列计算，
+  # 否则 printf 的 %-Ns 按字符补齐，中文列会偏移、越往后越错位。
+  # dw(): 宽度 = ASCII 字符数 + 2 × 中文字符数（中文在 UTF-8 里是 3 字节）
+  grep -v '^#' "$HIST" | tail -n "$n" | LC_ALL=C awk -F'\t' -v b="$B" -v r="$R" '
+    function dw(s,  t,a,c){ c=s; a=gsub(/[ -~]/,"",c); t=length(s); return a + 2*int((t-a)/3) }
+    function pr(s,w,  k){ if(s=="") s="-"; k=w-dw(s); if(k<0) k=0; return s sprintf("%" k "s","") }
+    BEGIN{
+      printf "%s", b
+      printf "%s\n", pr("时间",20) pr("位置",8) pr("腾讯",9) pr("国内",9) \
+                     pr("Cloudflare",11) pr("推特",8) pr("YouTube",9) \
+                     pr("上传",8) pr("样本",7) pr("耗时",7) "判定"
+      printf "%s", r
+    }
+    {
+      for(i=1;i<=11;i++) if($i=="") $i="-"
+      printf "%s\n", pr($1,20) pr($2,8) pr($3,9) pr($4,9) \
+                     pr($5,11) pr($6,8) pr($7,9) \
+                     pr($8,8) pr($9,7) pr($10,7) $11
+    }'
   say ""
   grep -v '^#' "$HIST" | tail -n "$n" | awk -F'\t' '
     function isnum(x){return x ~ /^[0-9.]+$/}
     {if(isnum($3)){t++;ts+=$3} if(isnum($4)){c++;cs+=$4}
      if(isnum($5)){o++;os+=$5} if(isnum($6)){y++;ys+=$6} if(isnum($7)){f++;fs+=$7}}
-    END{printf "均值: Cloudflare %s | YouTube %s | 推特 %s | 腾讯 %s | 国内 %s Mbps\n",
-      (o?sprintf("%.2f",os/o):"-"), (y?sprintf("%.2f",ys/y):"-"), (f?sprintf("%.2f",fs/f):"-"),
-      (t?sprintf("%.2f",ts/t):"-"), (c?sprintf("%.2f",cs/c):"-")}'
+    END{printf "均值: 腾讯 %s | 国内 %s | Cloudflare %s | 推特 %s | YouTube %s Mbps\n",
+      (t?sprintf("%.2f",ts/t):"-"), (c?sprintf("%.2f",cs/c):"-"), (o?sprintf("%.2f",os/o):"-"),
+      (f?sprintf("%.2f",fs/f):"-"), (y?sprintf("%.2f",ys/y):"-")}'
 }
 
 clear_history() {
