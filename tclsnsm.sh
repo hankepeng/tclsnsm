@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="1.5.1"
+VERSION="1.5.2"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -292,7 +292,7 @@ dl_retry() {
 
 # 推特(Fastly): 多轮累计, 直到累计时长 >= FASTLY_MIN_SECS, 消除 TCP 慢启动误差
 # 输出 "Mbps 样本MB 耗时s"，失败返回 1
-fastly_speed() {
+_fastly_once() {
   local rounds=0 maxrounds=8 url out mb size tsec
   local tot_b=0 tot_t=0
   while [ "$rounds" -lt "$maxrounds" ]; do
@@ -315,6 +315,21 @@ fastly_speed() {
     if (t+0 <= 0) exit 1;
     printf "%.2f %.2f %.2f", b*8/1000000/t, b/1048576, t
   }'
+}
+
+# 单流偶发会被压到个位数（实测同一台机器同一 URL 可从 4Mbps 跳到 440Mbps），
+# 读数 <10Mbps 时自动重测一次取较高值，避免把瞬时抖动记成“链路很慢”。
+fastly_speed() {
+  local a b va vb
+  a=$(_fastly_once) || return 1
+  va=$(printf '%s' "$a" | awk '{print $1}')
+  if awk -v v="$va" 'BEGIN{exit !(v+0 < 10)}'; then
+    if b=$(_fastly_once); then
+      vb=$(printf '%s' "$b" | awk '{print $1}')
+      [ "$(awk -v x="$va" -v y="$vb" 'BEGIN{print (y+0 > x+0) ? 1 : 0}')" = "1" ] && a=$b
+    fi
+  fi
+  printf '%s' "$a"
 }
 
 # 推特(Fastly) 4 路并发：播放器是分段+多连接下载，单连接数值只是下限
