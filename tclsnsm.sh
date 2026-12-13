@@ -1,4 +1,4 @@
-#!/bin/bash
+﻿#!/bin/bash
 # =============================================================================
 # tclsnsm — Tencent Cloud Lighthouse Server Network Speed Monitoring
 #            腾讯云轻量应用服务器 网速监控 / 限速检测工具
@@ -21,10 +21,10 @@
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 1.1.0
+# 版本: 1.1.1
 # =============================================================================
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -296,7 +296,13 @@ clear_history() {
 }
 
 # ---------------- 定时任务 ----------------
-cron_line() { printf '*/%s * * * * %s test >/dev/null 2>&1' "$INTERVAL" "$BIN"; }
+# 注意: cron 的分钟字段范围是 0-59，直接写 "*/60" 会被 crontab 拒绝(bad minute)，
+#       表现为"开启了却一直是关闭"。这里改为【每分钟唤醒 + 脚本自己判断是否到期】，
+#       任何 5~1440 分钟的间隔都能可靠工作。
+LAST_DIR="/var/lib/tclsnsm"
+LASTFILE="$LAST_DIR/lastrun"
+
+cron_line() { printf '* * * * * %s tick >/dev/null 2>&1' "$BIN"; }
 
 install_cron() {
   need_root || return 1
@@ -308,11 +314,27 @@ install_cron() {
     err "请先安装到 $BIN（运行: sudo ./tclsnsm.sh install）"
     return 1
   fi
-  local tmp; tmp=$(mktemp) || return 1
+  local tmp out
+  tmp=$(mktemp) || { err "创建临时文件失败"; return 1; }
   crontab -l 2>/dev/null | grep -v 'tclsnsm' > "$tmp"
   cron_line >> "$tmp"
-  crontab "$tmp" && ok "已开启自动测速：每 ${INTERVAL} 分钟一次"
+  # crontab 要求文件以换行结尾，否则报 "missing newline before EOF"
+  printf '\n' >> "$tmp"
+  if ! out=$(crontab "$tmp" 2>&1); then
+    err "写入 crontab 失败：${out:-未知错误}"
+    rm -f "$tmp"
+    return 1
+  fi
   rm -f "$tmp"
+
+  if cron_enabled; then
+    mkdir -p "$LAST_DIR" 2>/dev/null
+    date +%s > "$LASTFILE" 2>/dev/null
+    ok "已开启自动测速：每 ${INTERVAL} 分钟一次"
+  else
+    err "crontab 写入后校验失败，请执行 crontab -l 检查"
+    return 1
+  fi
 }
 
 remove_cron() {
@@ -320,11 +342,29 @@ remove_cron() {
   command -v crontab >/dev/null 2>&1 || { warn "本机无 crontab，无需关闭"; return 0; }
   local tmp; tmp=$(mktemp) || return 1
   crontab -l 2>/dev/null | grep -v 'tclsnsm' > "$tmp"
-  crontab "$tmp" 2>/dev/null; rm -f "$tmp"
+  printf '\n' >> "$tmp"
+  crontab "$tmp" 2>/dev/null
+  rm -f "$tmp"
   ok "已关闭自动测速"
 }
 
 cron_enabled() { crontab -l 2>/dev/null | grep -q 'tclsnsm'; }
+
+# 由 cron 每分钟唤醒，到期(INTERVAL 分钟)才真正测速
+tick() {
+  load_conf
+  local now last due
+  mkdir -p "$LAST_DIR" 2>/dev/null
+  now=$(date +%s)
+  last=$(cat "$LASTFILE" 2>/dev/null)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  due=$((INTERVAL * 60))
+  [ "$due" -lt 60 ] && due=60
+  [ $((now - last)) -lt "$due" ] && return 0
+  echo "$now" > "$LASTFILE" 2>/dev/null
+  need_curl || return 1
+  run_once 1 "$ENABLE_UPLOAD"
+}
 
 # ---------------- 诊断 ----------------
 diag() {
@@ -398,13 +438,30 @@ toggle_upload() {
   ok "上传测试: $([ "$ENABLE_UPLOAD" = "1" ] && echo 已开启 || echo 已关闭)"
 }
 
+# 上次自动测速距今多久
+last_run_desc() {
+  local last now diff
+  last=$(cat "$LASTFILE" 2>/dev/null)
+  case "$last" in ''|*[!0-9]*) echo "无记录"; return ;; esac
+  now=$(date +%s); diff=$((now - last))
+  [ "$diff" -lt 0 ] && diff=0
+  if [ "$diff" -lt 60 ]; then
+    echo "${diff} 秒前"
+  elif [ "$diff" -lt 3600 ]; then
+    echo "$((diff / 60)) 分钟前"
+  else
+    echo "$((diff / 3600)) 小时 $(((diff % 3600) / 60)) 分钟前"
+  fi
+}
+
 status() {
   load_conf
   title "当前状态"
   printf '  %-16s %s\n' "服务器位置:" "$([ "$MODE" = cn ] && echo 境内 || echo 境外)"
   printf '  %-16s %s 分钟\n' "测速间隔:" "$INTERVAL"
   printf '  %-16s %s\n' "上传测试:" "$([ "$ENABLE_UPLOAD" = "1" ] && echo 开启 || echo 关闭)"
-  printf '  %-16s %s\n' "自动测速:" "$(cron_enabled && echo 已开启 || echo 未开启)"
+  printf '  %-16s %s\n' "自动测速:" "$(cron_enabled && echo "已开启（每 ${INTERVAL} 分钟）" || echo 未开启)"
+  printf '  %-16s %s\n' "上次自动测速:" "$(last_run_desc)"
   printf '  %-16s %s\n' "配置:" "$CONF"
   printf '  %-16s %s\n' "历史:" "$HIST ($(hist_count) 条)"
   printf '  %-16s %s\n' "版本:" "v$VERSION"
@@ -425,7 +482,7 @@ do_uninstall() {
   printf '%s' "确认卸载(删除脚本/配置/历史)? (y/N) "; read -r a
   [ "$a" = "y" ] || { say "已取消"; return; }
   remove_cron >/dev/null 2>&1
-  rm -f "$BIN"; rm -rf "$CONF_DIR" "$LOG_DIR" "$WORK"
+  rm -f "$BIN"; rm -rf "$CONF_DIR" "$LOG_DIR" "$WORK" "$LAST_DIR"
   ok "已卸载"
 }
 
@@ -434,7 +491,7 @@ menu() {
   while true; do
     load_conf
     printf '\n%s\n' "${C}${B}┌──────────────────────────────────────────────┐${R}"
-    printf '%s\n'   "${C}${B}│  腾讯云轻量服务器 网速监控 / 限速检测 v$VERSION  │${R}"
+    printf '%s\n'   "${C}${B}│  腾讯云轻量服务器 网速监控 / 限速检测 v$VERSION │${R}"
     printf '%s\n'   "${C}${B}└──────────────────────────────────────────────┘${R}"
     printf '  %s\n' "服务器: $([ "$MODE" = cn ] && echo 境内 || echo 境外)   自动测速: $(cron_enabled && echo "每 ${INTERVAL} 分钟" || echo 关闭)"
     say ""
@@ -508,6 +565,9 @@ main() {
   case "${1:-}" in
     ""|menu)          menu ;;
     test)             need_curl || exit 1; run_once "${2:-1}" "$ENABLE_UPLOAD" ;;
+    tick)             tick ;;
+    enable)           load_conf; install_cron ;;
+    disable)          load_conf; remove_cron ;;
     diag)             diag ;;
     history)          load_conf; show_history "${2:-20}" ;;
     status)           status ;;
