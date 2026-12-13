@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="1.4.1"
+VERSION="1.5.0"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -47,8 +47,8 @@ T_CN="${T_CN:-https://mirrors.tuna.tsinghua.edu.cn/debian/ls-lR.gz}"
 T_OS="${T_OS:-https://speed.cloudflare.com/__down?bytes=50000000}"
 T_YT="${T_YT:-https://dl.google.com/dl/android/studio/ide-zips/2023.3.1.18/android-studio-2023.3.1.18-linux.tar.gz}"
 T_YT2="${T_YT2:-https://dl.google.com/go/go1.21.5.linux-amd64.tar.gz}"
-T_FASTLY="${T_FASTLY:-https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js}"
-T_FASTLY2="${T_FASTLY2:-https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/build/three.module.js}"
+T_FASTLY="${T_FASTLY:-https://fastly.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js}"
+T_FASTLY2="${T_FASTLY2:-https://fastly.jsdelivr.net/gh/mrdoob/three.js@r160/build/three.module.js}"
 T_UP="${T_UP:-https://speed.cloudflare.com/__up}"
 
 # 升级源(可用环境变量覆盖)
@@ -312,6 +312,24 @@ fastly_speed() {
   }'
 }
 
+# 推特(Fastly) 4 路并发：播放器是分段+多连接下载，单连接数值只是下限
+# 输出 "合计Mbps 成功连接数"，失败返回 1
+fastly_parallel() {
+  local i tmp line
+  tmp=$(mktemp -d 2>/dev/null) || return 1
+  for i in 1 2 3 4; do
+    ( curl -A "$UA" -o /dev/null -s -L --max-redirs 3 --connect-timeout 8 --max-time 20 \
+        -w '%{speed_download} %{size_download}\n' "$T_FASTLY" > "$tmp/$i" 2>/dev/null ) &
+  done
+  wait
+  line=$(cat "$tmp"/* 2>/dev/null | awk '
+    { if ($2+0 >= 80000) { s += $1; c++ } }
+    END { if (!c) exit 1; printf "%.2f %d", s*8/1000000, c }')
+  rm -rf "$tmp"
+  [ -z "$line" ] && return 1
+  printf '%s' "$line"
+}
+
 up_speed() {
   local f="$WORK/up.bin" bps
   if [ ! -f "$f" ]; then
@@ -358,7 +376,7 @@ verdict() {
 run_once() {
   load_conf
   local quiet=${1:-0} withup=${2:-$ENABLE_UPLOAD}
-  local tx cn os yt fs up v now fsline fsmb fss fs_v
+  local tx cn os yt fs up v now fsline fsmb fss fs_v fsp fs_single fs_agg
 
   [ "$quiet" = "0" ] && title "开始测速（位置: $MODE）"
 
@@ -379,19 +397,35 @@ run_once() {
   [ -z "$yt" ] && yt=$(dl_retry "$T_YT2" 20)
   [ "$quiet" = "0" ] && { [ -n "$yt" ] && ok "YouTube: ${yt} Mbps" || warn "YouTube: 失败（Google 线路不可达）"; }
 
-  [ "$quiet" = "0" ] && say "5/6 推特（Fastly CDN，自动多轮累计）..."
+  [ "$quiet" = "0" ] && say "5/6 推特（Fastly CDN，4 路并发 + 单流参考）..."
+  # 记录值取 4 路并发合计：播放器是分段多连接下载，单流会被单连接限速/慢启动严重低估
+  fsp=$(fastly_parallel)
   fsline=$(fastly_speed)
   if [ -n "$fsline" ]; then
-    fs_v=$(printf '%s' "$fsline" | awk '{print $1}')
+    fs_single=$(printf '%s' "$fsline" | awk '{print $1}')
     fsmb=$(printf '%s' "$fsline" | awk '{print $2}')
     fss=$(printf '%s' "$fsline" | awk '{print $3}')
   else
-    fs_v=""; fsmb="-"; fss="-"
+    fs_single=""; fsmb="-"; fss="-"
   fi
+  if [ -n "$fsp" ]; then
+    fs_agg=$(printf '%s' "$fsp" | awk '{print $1}')
+  else
+    fs_agg=""
+  fi
+  # 记录值取“单流 / 4 路并发”中较高的一个：两者都是同一条链路的观测值，
+  # 单流会被单连接限速低估，并发偶尔会因冷缓存抖动，取高值更接近真实能力。
+  fs_v=$(awk -v a="$(num "$fs_single")" -v b="$(num "$fs_agg")" 'BEGIN{
+    v = (a > b ? a : b); if (v <= 0) exit 1; printf "%.2f", v }') || fs_v=""
   if [ "$quiet" = "0" ]; then
     if [ -n "$fs_v" ]; then
-      ok "推特CDN: ${fs_v} Mbps（样本 ${fsmb} MB / ${fss} 秒）"
-      awk -v f="$fs_v" 'BEGIN{exit !(f<5)}' && warn "推特CDN 偏慢，刷推/看视频可能卡顿"
+      ok "推特CDN: ${fs_v} Mbps（取单流/并发较高值，看视频按此判断）"
+      [ -n "$fs_single" ] && say "   单流: ${fs_single} Mbps（样本 ${fsmb} MB / ${fss} 秒）"
+      [ -n "$fs_agg" ] && say "   4 路并发合计: ${fs_agg} Mbps（$(printf '%s' "$fsp" | awk '{print $2}') 条连接）"
+      if [ -n "$fs_single" ] && awk -v a="$fs_single" -v b="$(num "$fs_agg")" 'BEGIN{exit !(a<10 && b>=30)}'; then
+        warn "单连接偏慢但多连接正常 → 手机看视频用多连接，实际体验通常没问题"
+      fi
+      awk -v f="$fs_v" 'BEGIN{exit !(f<5)}' && warn "推特 <5Mbps，视频会明显缓冲"
     else
       warn "推特CDN: 失败（可能被墙/目标不可达）"
     fi
@@ -551,19 +585,28 @@ diag() {
   say "原理：腾讯云“无限流量”套餐超额后只限制【公网带宽】，【腾讯内网】不受影响。"
   say "      内网快 + 公网慢 = 官方限速；公网正常但推特慢 = 落地到 Fastly 的线路问题。"
   say ""
-  local tx cn os yt fsline fs up v fsmb fss
+  local tx cn os yt fsline fs up v fsmb fss fsp fs_single fs_agg
   say "1/5 腾讯镜像（基线）..."; tx=$(dl_retry "$T_TX" 25)
   say "2/5 国内公共镜像...";     cn=$(dl_retry "$T_CN" 25)
   say "3/5 Cloudflare...";      os=$(dl_retry "$T_OS" 20)
   say "4/5 YouTube（Google CDN）..."; yt=$(dl_retry "$T_YT" 20); [ -z "$yt" ] && yt=$(dl_retry "$T_YT2" 20)
-  say "5/5 推特 Fastly...";      fsline=$(fastly_speed)
+  say "5/5 推特 Fastly（4 路并发 + 单流参考）..."
+  fsp=$(fastly_parallel)
+  fsline=$(fastly_speed)
   if [ -n "$fsline" ]; then
-    fs=$(printf '%s' "$fsline" | awk '{print $1}')
+    fs_single=$(printf '%s' "$fsline" | awk '{print $1}')
     fsmb=$(printf '%s' "$fsline" | awk '{print $2}')
     fss=$(printf '%s' "$fsline" | awk '{print $3}')
   else
-    fs=""; fsmb="-"; fss="-"
+    fs_single=""; fsmb="-"; fss="-"
   fi
+  if [ -n "$fsp" ]; then
+    fs_agg=$(printf '%s' "$fsp" | awk '{print $1}')
+  else
+    fs_agg=""
+  fi
+  fs=$(awk -v a="$(num "$fs_single")" -v b="$(num "$fs_agg")" 'BEGIN{
+    v = (a > b ? a : b); if (v <= 0) exit 1; printf "%.2f", v }') || fs=""
   up=$(up_speed); [ -z "$up" ] && up="-"
   say ""
   printf '%s\n' "${B}测速结果${R}"
@@ -571,7 +614,9 @@ diag() {
   printf '  %-14s %s Mbps\n' "国内镜像:" "${cn:--}"
   printf '  %-14s %s Mbps\n' "Cloudflare:" "${os:--}"
   printf '  %-14s %s Mbps\n' "YouTube:"    "${yt:--}"
-  printf '  %-14s %s Mbps（样本 %s MB / %s 秒）\n' "推特CDN:" "${fs:--}" "$fsmb" "$fss"
+  printf '  %-14s %s Mbps（单流/并发取高值）\n' "推特CDN:" "${fs:--}"
+  [ -n "$fs_single" ] && printf '  %-14s %s Mbps（样本 %s MB / %s 秒）\n' "推特单流:" "$fs_single" "$fsmb" "$fss"
+  [ -n "$fs_agg" ] && printf '  %-14s %s Mbps（4 路合计）\n' "推特并发:" "$fs_agg"
   printf '  %-14s %s Mbps\n' "上传:"     "$up"
   v=$(verdict "${tx:--}" "${cn:--}" "${os:--}" "${fs:--}")
   say ""
@@ -583,10 +628,11 @@ diag() {
   esac
   say ""
   if is_overseas; then
-    say "参考阈值(境外): 内网 ≥100Mbps 正常；Cloudflare <2Mbps 视为被限速；推特 <5Mbps 视为视频会卡。"
+    say "参考阈值(境外): 内网 ≥100Mbps 正常；Cloudflare <2Mbps 视为被限速。"
   else
-    say "参考阈值(境内): 内网 ≥100Mbps 正常；公网 <2Mbps 视为被限速；推特 <5Mbps 视为视频会卡。"
+    say "参考阈值(境内): 内网 ≥100Mbps 正常；公网 <2Mbps 视为被限速。"
   fi
+  say "推特参考: 单流 <3Mbps 时 1080p 会缓冲（手机看 720p 约需 2~3Mbps）；并发值才是看视频的实际能力。"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$MODE" \
     "${tx:--}" "${cn:--}" "${os:--}" "${yt:--}" "${fs:--}" "$up" "${fsmb:--}" "${fss:--}" "$v" >> "$HIST"
 }
@@ -877,12 +923,16 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
 
 YouTube 测速说明:
   YouTube 视频地址(googlevideo.com)带签名, 无法直接固定 URL 下载,
-  因此改用 Google 官方下载 CDN(redirector.gvt1.com / dl.google.com) 衡量"到 Google 的线路质量",
+  因此改用 Google 官方下载 CDN(dl.google.com) 衡量"到 Google 的线路质量",
   可近似代表油管视频缓冲能力。
 
 推特测速说明:
-  自动多轮下载并累加（至少 ${FASTLY_MIN_SECS} 秒样本），避免 TCP 慢启动造成低估；
-  历史中会记录“样本大小/耗时”，便于判断该次读数是否可靠。
+  目标固定为 fastly.jsdelivr.net（与 video.twimg.com 同属 Fastly，避免 jsDelivr 多 CDN 漂移）；
+  同时测“单流多轮累计”与“4 路并发合计”，记录进历史的是两者较高值：
+    · 单流常被单连接限速 / TCP 慢启动低估（可能只有 5Mbps，实际可跑几百 Mbps）
+    · 播放器是分段多连接下载，并发合计更接近真实看视频能力
+  样本/耗时两列来自单流测量，可判断该次读数是否可靠。
+  实测参考: 手机看 720p 约需 2~3Mbps，1080p 约需 5~8Mbps，4K 约需 20Mbps+。
 
 判定规则:
   腾讯镜像 ≥100Mbps 且 公网 <2Mbps   → 公网被限速
