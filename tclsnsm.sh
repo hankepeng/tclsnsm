@@ -27,10 +27,10 @@
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 1.2.2
+# 版本: 1.2.3
 # =============================================================================
 
-VERSION="1.2.2"
+VERSION="1.2.3"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -582,11 +582,15 @@ do_upgrade() {
   need_curl || return 1
   load_conf
   title "检查并升级脚本"
-  local tmp got="" ver
+  local tmp got="" ver cb
+  cb=$(date +%s)
   tmp=$(mktemp) || { err "创建临时文件失败"; return 1; }
   for m in $UPGRADE_MIRRORS; do
     say "尝试: ${m}${UPGRADE_URL}"
-    if curl -fsSL --connect-timeout 10 --max-time 60 -A "$UA" -o "$tmp" "${m}${UPGRADE_URL}" 2>/dev/null \
+    # 追加 cache-busting 参数 + no-cache 头，避免命中镜像/CDN 的旧缓存
+    if curl -fsSL --connect-timeout 10 --max-time 60 -A "$UA" \
+         -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
+         -o "$tmp" "${m}${UPGRADE_URL}?cb=${cb}" 2>/dev/null \
        && [ "$(stat -c%s "$tmp" 2>/dev/null || echo 0)" -gt 3000 ]; then
       got=1; break
     fi
@@ -611,6 +615,9 @@ do_upgrade() {
   # 防止把新版本降级成旧版本
   if [ "$(printf '%s\n%s\n' "$VERSION" "$ver" | sort -V | tail -1)" = "$VERSION" ]; then
     warn "远端版本 v$ver 低于当前 v$VERSION，已跳过（不做降级）"
+    say "  说明: 这通常不是 bug，而是 GitHub 的 raw CDN 或加速镜像仍在返回旧缓存。"
+    say "        已附带 no-cache 参数请求；若刚发布新版本，请等 1~5 分钟后重试。"
+    say "        也可强制指定来源: UPGRADE_URL=https://raw.githubusercontent.com/hankepeng/tclsnsm/main/tclsnsm.sh sudo -E tclsnsm upgrade"
     rm -f "$tmp"; return 0
   fi
   ok "发现新版本: v$ver（当前 v$VERSION）"
