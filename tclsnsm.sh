@@ -27,10 +27,10 @@
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 1.2.3
+# 版本: 1.2.4
 # =============================================================================
 
-VERSION="1.2.3"
+VERSION="1.2.4"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -582,42 +582,68 @@ do_upgrade() {
   need_curl || return 1
   load_conf
   title "检查并升级脚本"
-  local tmp got="" ver cb
+  local tmp f u ver best_ver="" cb sz v
   cb=$(date +%s)
   tmp=$(mktemp) || { err "创建临时文件失败"; return 1; }
+
+  # 加速镜像的缓存并不同步(同一时刻不同边缘可能返回不同版本)，
+  # 因此把所有来源都取一遍，选出版本最高的那份，避免"拿到旧缓存导致不升级"。
   for m in $UPGRADE_MIRRORS; do
+    u="${m}${UPGRADE_URL}"
+    f=$(mktemp) || continue
     say "尝试: ${m}${UPGRADE_URL}"
-    # 追加 cache-busting 参数 + no-cache 头，避免命中镜像/CDN 的旧缓存
-    if curl -fsSL --connect-timeout 10 --max-time 60 -A "$UA" \
+    if curl -fsSL --connect-timeout 8 --max-time 45 -A "$UA" \
          -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
-         -o "$tmp" "${m}${UPGRADE_URL}?cb=${cb}" 2>/dev/null \
-       && [ "$(stat -c%s "$tmp" 2>/dev/null || echo 0)" -gt 3000 ]; then
-      got=1; break
+         -o "$f" "${u}?cb=${cb}" 2>/dev/null; then
+      sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+      if [ "$sz" -gt 3000 ] && bash -n "$f" 2>/dev/null; then
+        v=$(grep -m1 '^VERSION=' "$f" | cut -d'"' -f2)
+        case "$v" in ''|*[!0-9.]*) v="0" ;; esac
+        say "    → 版本 v$v（$sz 字节）"
+        if [ -z "$best_ver" ] || [ "$(printf '%s\n%s\n' "$best_ver" "$v" | sort -V | tail -1)" = "$v" ]; then
+          best_ver=$v
+          cp "$f" "$tmp"
+        fi
+      else
+        warn "    → 内容无效或语法校验失败，忽略"
+      fi
     fi
+    rm -f "$f"
   done
-  if [ -z "$got" ]; then
-    err "下载失败（GitHub 与镜像均不可达），请稍后重试"
+
+  # 再试一次 GitHub Contents API（缓存策略与 raw 不同，常能拿到最新）
+  if [ -z "$best_ver" ] || [ "$(printf '%s\n%s\n' "$best_ver" "$VERSION" | sort -V | tail -1)" != "$best_ver" ]; then
+    f=$(mktemp) || true
+    if [ -n "${f:-}" ] && curl -fsSL --connect-timeout 8 --max-time 45 -A "$UA" \
+         -H 'Accept: application/vnd.github.raw' \
+         -o "$f" "https://api.github.com/repos/hankepeng/tclsnsm/contents/tclsnsm.sh?ref=main&cb=${cb}" 2>/dev/null; then
+      sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+      if [ "$sz" -gt 3000 ] && bash -n "$f" 2>/dev/null; then
+        v=$(grep -m1 '^VERSION=' "$f" | cut -d'"' -f2)
+        case "$v" in ''|*[!0-9.]*) v="0" ;; esac
+        say "GitHub API → 版本 v$v（$sz 字节）"
+        if [ -z "$best_ver" ] || [ "$(printf '%s\n%s\n' "$best_ver" "$v" | sort -V | tail -1)" = "$v" ]; then
+          best_ver=$v; cp "$f" "$tmp"
+        fi
+      fi
+    fi
+    [ -n "${f:-}" ] && rm -f "$f"
+  fi
+
+  if [ -z "$best_ver" ]; then
+    err "所有来源均下载失败（GitHub 与镜像不可达），请稍后重试"
     rm -f "$tmp"; return 1
   fi
-  if ! bash -n "$tmp" 2>/dev/null; then
-    err "下载到的脚本语法校验失败，已放弃升级（原脚本未改动）"
-    rm -f "$tmp"; return 1
-  fi
-  ver=$(grep -m1 '^VERSION=' "$tmp" | cut -d'"' -f2)
+  ver=$best_ver
   say ""
-  case "$ver" in
-    "" ) ver="未知" ;;
-  esac
   if [ "$ver" = "$VERSION" ]; then
     ok "当前已是最新版本 v$VERSION"
     rm -f "$tmp"; return 0
   fi
-  # 防止把新版本降级成旧版本
   if [ "$(printf '%s\n%s\n' "$VERSION" "$ver" | sort -V | tail -1)" = "$VERSION" ]; then
-    warn "远端版本 v$ver 低于当前 v$VERSION，已跳过（不做降级）"
-    say "  说明: 这通常不是 bug，而是 GitHub 的 raw CDN 或加速镜像仍在返回旧缓存。"
-    say "        已附带 no-cache 参数请求；若刚发布新版本，请等 1~5 分钟后重试。"
-    say "        也可强制指定来源: UPGRADE_URL=https://raw.githubusercontent.com/hankepeng/tclsnsm/main/tclsnsm.sh sudo -E tclsnsm upgrade"
+    warn "已取到的最新远端版本为 v$ver，低于当前 v$VERSION，不做降级"
+    say "  说明: 通常不是 bug，而是 GitHub raw 或加速镜像仍在返回旧缓存（各边缘不同步）。"
+    say "        新版本发布后一般需要 1~5 分钟才能全部刷新，可稍后重试。"
     rm -f "$tmp"; return 0
   fi
   ok "发现新版本: v$ver（当前 v$VERSION）"
