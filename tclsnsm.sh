@@ -27,10 +27,10 @@
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 1.3.0
+# 版本: 1.3.1
 # =============================================================================
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -707,12 +707,16 @@ do_uninstall() {
 
 menu() {
   need_curl || { say ""; return 1; }
+  local bw=48 pad rpad
   while true; do
     load_conf
+    # 项目地址居中放进标题框内（框内可用宽度 48 列）
+    pad=$(( (bw - ${#PROJECT_URL}) / 2 )); [ "$pad" -lt 0 ] && pad=0
+    rpad=$(( bw - pad - ${#PROJECT_URL} )); [ "$rpad" -lt 0 ] && rpad=0
     printf '\n%s\n' "${C}${B}┌────────────────────────────────────────────────┐${R}"
     printf '%s\n'   "${C}${B}│  腾讯云轻量服务器 网速监控 / 限速检测 v$VERSION  │${R}"
+    printf '%s\n'   "${C}${B}│$(printf '%*s' "$pad" "")${PROJECT_URL}$(printf '%*s' "$rpad" "")│${R}"
     printf '%s\n'   "${C}${B}└────────────────────────────────────────────────┘${R}"
-    printf '%s\n'   "  项目地址: ${C}${PROJECT_URL}${R}"
     printf '  %s\n' "位置: $MODE   自动测速: $(cron_enabled && echo "每 ${INTERVAL} 分钟" || echo 关闭)"
     say ""
     say "   1) 立即测速（下载，含推特 CDN）"
