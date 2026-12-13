@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="1.4.0"
+VERSION="1.4.1"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -59,6 +59,11 @@ UPGRADE_MIRRORS=" https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/
 UA="Mozilla/5.0 (X11; Linux x86_64) tclsnsm/$VERSION"
 MIN_BYTES=80000          # 单目标最少字节, 低于视为失败
 FASTLY_MIN_SECS=3        # 推特测速最少累计时长, 低于则继续多下几轮(消除慢启动误差)
+
+# 时间统一按北京时区记录：部分服务器系统时区是 UTC(如香港/海外机)，
+# 不指定的话历史时间会比北京时间慢 8 小时，容易误判"什么时候测的"。
+REC_TZ="${REC_TZ:-Asia/Shanghai}"
+export TZ="${TZ:-$REC_TZ}"
 
 if [ -t 1 ]; then
   R=$'\033[0m'; B=$'\033[1m'; G=$'\033[32m'; Y=$'\033[33m'; E=$'\033[31m'; C=$'\033[36m'
@@ -650,9 +655,17 @@ status() {
   printf '  %-16s %s\n' "快捷命令:" "$(shortcut_state)$([ -L "$TCL_BIN" ] && echo "（tcl 可用）" || echo "（tcl 未创建）")"
   printf '  %-16s %s\n' "自动测速:" "$(cron_enabled && echo "已开启（每 ${INTERVAL} 分钟）" || echo 未开启)"
   printf '  %-16s %s\n' "上次自动测速:" "$(last_run_desc)"
+  local sys_tz
+  sys_tz=$(readlink -f /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||')
+  printf '  %-16s %s\n' "记录时区:" "$(date '+%Z %z')（系统: ${sys_tz:-未知}）"
   printf '  %-16s %s\n' "配置:" "$CONF"
   printf '  %-16s %s\n' "历史:" "$HIST ($(hist_count) 条)"
   printf '  %-16s %s\n' "版本:" "v$VERSION"
+  if [ -n "${sys_tz:-}" ] && [ "$sys_tz" != "$REC_TZ" ]; then
+    say ""
+    say "  提示: 系统时区是 $sys_tz，测速时间已统一按 $REC_TZ 记录。"
+    say "        若想让整台服务器都用北京时间: timedatectl set-timezone $REC_TZ"
+  fi
 }
 
 do_install() {
@@ -880,6 +893,7 @@ YouTube 测速说明:
 
 配置文件: $CONF
 历史记录: $HIST
+时间基准: 北京时间（$REC_TZ，与系统时区无关；可用 REC_TZ=UTC 覆盖）
 EOF
 }
 
