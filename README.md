@@ -34,21 +34,19 @@
 - Debian 12 / Ubuntu 22.04+ / CentOS 7+
 - `bash` 4+、`curl`、`awk`、`cron`
 
-## 安装
+## 安装（一条命令）
 
 ```bash
-# 方式一：直接下载运行
-curl -fsSL https://raw.githubusercontent.com/hankepeng/tclsnsm/main/tclsnsm.sh -o tclsnsm.sh
-chmod +x tclsnsm.sh
-sudo ./tclsnsm.sh            # 进入菜单
-sudo ./tclsnsm.sh install    # 安装成全局命令 /usr/local/bin/tclsnsm
-
-# 方式二：git clone
-git clone https://github.com/hankepeng/tclsnsm.git
-cd tclsnsm && chmod +x tclsnsm.sh && sudo ./tclsnsm.sh install
+curl -fsSL https://raw.githubusercontent.com/hankepeng/tclsnsm/main/install.sh | sudo bash
 ```
 
-安装后直接运行：
+国内网络访问 GitHub 慢/失败时，用镜像一键版：
+
+```bash
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/hankepeng/tclsnsm/main/install.sh | sudo bash
+```
+
+执行后会自动下载、安装到 `/usr/local/bin/tclsnsm` 并直接打开菜单。之后随时输入：
 
 ```bash
 sudo tclsnsm
