@@ -1,9 +1,11 @@
-﻿# tclsnsm
+# tclsnsm
 
 > 腾讯云轻量应用服务器 网速监控 / 官方限速检测工具
 > Tencent Cloud Lighthouse Server Network Speed Monitoring
 
 一条命令搞定：**判断你的轻量服务器是否被腾讯云官方限速**，并把每小时测速结果留档。
+
+项目地址：<https://github.com/hankepeng/tclsnsm>
 
 ## 为什么需要它
 
@@ -21,7 +23,7 @@
 
 ## 功能
 
-- 一键测速：腾讯镜像（内网基线）、国内公共镜像、Cloudflare 境外、**推特 CDN（Fastly）**、上传（可选）
+- 一键测速：腾讯镜像（内网基线）、国内公共镜像、**Cloudflare**、**YouTube（Google CDN）**、**推特 CDN（Fastly）**、上传（可选）
 - 自动判定是否被官方限速，并给出处置建议
 - **单独判定到推特 CDN 的实际下行能力**，预判“刷推/看视频会不会卡”
 - 可选服务器位置（境内 / 境外），影响判定阈值
@@ -42,6 +44,19 @@
 
 ```bash
 T_FASTLY=https://你的域名/bigfile.bin sudo tclsnsm test
+```
+
+## 为什么用 dl.google.com 测 YouTube
+
+YouTube 的视频地址（`*.googlevideo.com`）带时效签名，无法用固定 URL 反复下载，所以改用 Google 官方下载 CDN 测“到 Google 的实际带宽”：
+
+- 主目标：`dl.google.com/dl/android/studio/ide-zips/...`（约 165MB，足够跑满高带宽）
+- 备用目标：`dl.google.com/go/go1.21.5.linux-amd64.tar.gz`（约 66MB）
+
+两者与油管共用 Google 的边缘分发网络，可近似代表油管视频的缓冲能力。想换成自己的目标：
+
+```bash
+T_YT=https://你的地址/bigfile sudo tclsnsm test
 ```
 
 ## 依赖
@@ -80,8 +95,9 @@ sudo tclsnsm
 | 7 | 设置服务器位置（境内 / 境外） |
 | 8 | 开启 / 关闭 上传测试 |
 | 9 | 清空历史记录 |
-| s | 查看当前状态（含上次自动测速时间） |
-| u | 卸载 |
+| 10 | 查看当前状态（含上次自动测速时间） |
+| 11 | 检查并升级脚本 |
+| 12 | 卸载 |
 
 ## 命令用法
 
@@ -134,11 +150,13 @@ tclsnsm --help
 | `/var/log/tclsnsm/history.tsv` | 历史测速记录（Tab 分隔） |
 | `/var/tmp/tclsnsm/` | 上传测试临时文件 |
 
-历史格式（10 列；旧版 7 列 / 8 列会在启动时自动迁移，缺失项补 `-`）：
+历史格式（11 列；旧版 7 / 8 / 10 列会在启动时自动迁移，缺失项补 `-`）：
 
 ```
-时间    位置    腾讯镜像    国内镜像    境外    推特(Fastly)    上传    推特样本(MB)    推特耗时(s)    判定
+时间    位置    腾讯镜像    国内镜像    Cloudflare    YouTube    推特(Fastly)    上传    推特样本(MB)    推特耗时(s)    判定
 ```
+
+> 早期版本的“境外”列其实就是 Cloudflare 测速，v1.3.0 起改名为 `Cloudflare`，避免和其它境外目标混淆。
 
 ## 常见问题
 
