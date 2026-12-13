@@ -27,10 +27,10 @@
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 1.3.3
+# 版本: 1.3.4
 # =============================================================================
 
-VERSION="1.3.3"
+VERSION="1.3.4"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -406,8 +406,10 @@ show_history() {
     }
     {
       for(i=1;i<=11;i++) if($i=="") $i="-"
+      # 存储顺序: 3腾讯 4国内 5Cloudflare 6YouTube 7推特 8上传 9样本 10耗时 11判定
+      # 显示顺序: 腾讯 国内 Cloudflare 推特 YouTube（故 6/7 需互换，勿改错）
       printf "%s\n", pr($1,20) pr($2,8) pr($3,9) pr($4,9) \
-                     pr($5,11) pr($6,8) pr($7,9) \
+                     pr($5,11) pr($7,8) pr($6,9) \
                      pr($8,8) pr($9,7) pr($10,7) $11
     }'
   say ""
