@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="1.5.0"
+VERSION="1.5.1"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -49,6 +49,11 @@ T_YT="${T_YT:-https://dl.google.com/dl/android/studio/ide-zips/2023.3.1.18/andro
 T_YT2="${T_YT2:-https://dl.google.com/go/go1.21.5.linux-amd64.tar.gz}"
 T_FASTLY="${T_FASTLY:-https://fastly.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js}"
 T_FASTLY2="${T_FASTLY2:-https://fastly.jsdelivr.net/gh/mrdoob/three.js@r160/build/three.module.js}"
+# 并发测速用的 4 个互不相同的目标（同 URL 并发会被 Fastly 合并回源，导致假性极低）
+T_FL1="${T_FL1:-https://fastly.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js}"
+T_FL2="${T_FL2:-https://fastly.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.js}"
+T_FL3="${T_FL3:-https://fastly.jsdelivr.net/gh/mrdoob/three.js@r160/build/three.module.js}"
+T_FL4="${T_FL4:-https://fastly.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js}"
 T_UP="${T_UP:-https://speed.cloudflare.com/__up}"
 
 # 升级源(可用环境变量覆盖)
@@ -313,13 +318,16 @@ fastly_speed() {
 }
 
 # 推特(Fastly) 4 路并发：播放器是分段+多连接下载，单连接数值只是下限
+# 注意：4 条连接必须用 4 个不同 URL。若同时请求同一个 URL，Fastly 会做
+# request collapsing（回源只回一次，其余连接等它），测出的合计会假性极低。
 # 输出 "合计Mbps 成功连接数"，失败返回 1
 fastly_parallel() {
   local i tmp line
+  local -a urls=("$T_FL1" "$T_FL2" "$T_FL3" "$T_FL4")
   tmp=$(mktemp -d 2>/dev/null) || return 1
   for i in 1 2 3 4; do
     ( curl -A "$UA" -o /dev/null -s -L --max-redirs 3 --connect-timeout 8 --max-time 20 \
-        -w '%{speed_download} %{size_download}\n' "$T_FASTLY" > "$tmp/$i" 2>/dev/null ) &
+        -w '%{speed_download} %{size_download}\n' "${urls[$((i-1))]}" > "$tmp/$i" 2>/dev/null ) &
   done
   wait
   line=$(cat "$tmp"/* 2>/dev/null | awk '
@@ -399,8 +407,9 @@ run_once() {
 
   [ "$quiet" = "0" ] && say "5/6 推特（Fastly CDN，4 路并发 + 单流参考）..."
   # 记录值取 4 路并发合计：播放器是分段多连接下载，单流会被单连接限速/慢启动严重低估
-  fsp=$(fastly_parallel)
+  # 先单流（顺带预热边缘缓存），再 4 路并发；反过来并发容易撞冷缓存
   fsline=$(fastly_speed)
+  fsp=$(fastly_parallel)
   if [ -n "$fsline" ]; then
     fs_single=$(printf '%s' "$fsline" | awk '{print $1}')
     fsmb=$(printf '%s' "$fsline" | awk '{print $2}')
@@ -591,8 +600,9 @@ diag() {
   say "3/5 Cloudflare...";      os=$(dl_retry "$T_OS" 20)
   say "4/5 YouTube（Google CDN）..."; yt=$(dl_retry "$T_YT" 20); [ -z "$yt" ] && yt=$(dl_retry "$T_YT2" 20)
   say "5/5 推特 Fastly（4 路并发 + 单流参考）..."
-  fsp=$(fastly_parallel)
+  # 先单流（顺带预热边缘缓存），再 4 路并发；反过来并发容易撞冷缓存
   fsline=$(fastly_speed)
+  fsp=$(fastly_parallel)
   if [ -n "$fsline" ]; then
     fs_single=$(printf '%s' "$fsline" | awk '{print $1}')
     fsmb=$(printf '%s' "$fsline" | awk '{print $2}')
