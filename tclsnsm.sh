@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="1.3.4"
+VERSION="1.4.0"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -38,6 +38,7 @@ HIST="$LOG_DIR/history.tsv"
 LAST_DIR="/var/lib/tclsnsm"
 LASTFILE="$LAST_DIR/lastrun"
 BIN="/usr/local/bin/tclsnsm"
+TCL_BIN="/usr/local/bin/tcl"     # 快捷命令: tcl -> tclsnsm
 WORK="/var/tmp/tclsnsm"
 
 # ---- 测速目标(可用环境变量覆盖) ----
@@ -100,6 +101,8 @@ MODE=境内
 INTERVAL=60
 # 是否包含上传测试(1=包含, 0=不包含)
 ENABLE_UPLOAD=0
+# 是否创建快捷命令 tcl(1=开启, 0=关闭)
+ENABLE_SHORTCUT=1
 EOF
   fi
   if [ ! -f "$HIST" ]; then
@@ -178,6 +181,46 @@ load_conf() {
   esac
   INTERVAL="${INTERVAL:-60}"
   ENABLE_UPLOAD="${ENABLE_UPLOAD:-0}"
+  ENABLE_SHORTCUT="${ENABLE_SHORTCUT:-1}"   # 老配置无此项时默认开启
+  ensure_shortcut
+}
+
+# 维护快捷命令 tcl -> tclsnsm 的符号链接（幂等，非 root 或无主程序时静默跳过）
+ensure_shortcut() {
+  [ "$(id -u)" -eq 0 ] 2>/dev/null || return 0
+  [ -x "$BIN" ] || return 0
+  if [ "${ENABLE_SHORTCUT:-1}" = "1" ]; then
+    # 已经指向本程序就不用动
+    if [ -L "$TCL_BIN" ] && [ "$(readlink -f "$TCL_BIN" 2>/dev/null)" = "$(readlink -f "$BIN" 2>/dev/null)" ]; then
+      return 0
+    fi
+    # 已存在同名真实文件（非软链）则不覆盖，避免破坏别人的命令
+    if [ -e "$TCL_BIN" ] && [ ! -L "$TCL_BIN" ]; then
+      return 0
+    fi
+    ln -sfn "$BIN" "$TCL_BIN" 2>/dev/null
+  else
+    [ -L "$TCL_BIN" ] && rm -f "$TCL_BIN" 2>/dev/null
+  fi
+  return 0
+}
+
+shortcut_state() { [ "${ENABLE_SHORTCUT:-1}" = "1" ] && echo 开启 || echo 关闭; }
+
+toggle_shortcut() {
+  load_conf
+  if [ "$ENABLE_SHORTCUT" = "1" ]; then ENABLE_SHORTCUT=0; else ENABLE_SHORTCUT=1; fi
+  save_conf
+  ensure_shortcut
+  if [ "$ENABLE_SHORTCUT" = "1" ]; then
+    if [ -L "$TCL_BIN" ]; then
+      ok "快捷命令已开启：以后直接输入 tcl 即可"
+    else
+      warn "已开启，但创建 $TCL_BIN 失败（需 root 且已安装到 $BIN）"
+    fi
+  else
+    ok "快捷命令已关闭（$TCL_BIN 已移除）"
+  fi
 }
 
 save_conf() {
@@ -186,6 +229,7 @@ save_conf() {
 MODE=$MODE
 INTERVAL=$INTERVAL
 ENABLE_UPLOAD=$ENABLE_UPLOAD
+ENABLE_SHORTCUT=$ENABLE_SHORTCUT
 EOF
 }
 
@@ -603,6 +647,7 @@ status() {
   printf '  %-16s %s\n' "服务器位置:" "$MODE"
   printf '  %-16s %s 分钟\n' "测速间隔:" "$INTERVAL"
   printf '  %-16s %s\n' "上传测试:" "$([ "$ENABLE_UPLOAD" = "1" ] && echo 开启 || echo 关闭)"
+  printf '  %-16s %s\n' "快捷命令:" "$(shortcut_state)$([ -L "$TCL_BIN" ] && echo "（tcl 可用）" || echo "（tcl 未创建）")"
   printf '  %-16s %s\n' "自动测速:" "$(cron_enabled && echo "已开启（每 ${INTERVAL} 分钟）" || echo 未开启)"
   printf '  %-16s %s\n' "上次自动测速:" "$(last_run_desc)"
   printf '  %-16s %s\n' "配置:" "$CONF"
@@ -616,8 +661,13 @@ do_install() {
   if [ ! -f "$src" ]; then err "找不到源文件: $src"; return 1; fi
   install -m755 "$src" "$BIN" || { err "安装失败"; return 1; }
   init_dirs
+  ensure_shortcut
   ok "已安装到 $BIN"
-  say "现在可以直接运行: sudo tclsnsm"
+  if [ -L "$TCL_BIN" ]; then
+    say "现在可以直接运行: sudo tclsnsm   或快捷命令: sudo tcl"
+  else
+    say "现在可以直接运行: sudo tclsnsm"
+  fi
 }
 
 do_upgrade() {
@@ -701,6 +751,7 @@ do_upgrade() {
   install -m755 "$tmp" "$BIN" || { err "替换失败"; rm -f "$tmp"; return 1; }
   rm -f "$tmp"
   UPGRADED=1
+  ensure_shortcut
   ok "升级完成，配置与历史记录均已保留"
   if cron_enabled; then
     install_cron >/dev/null 2>&1 && ok "定时任务已同步刷新"
@@ -712,6 +763,7 @@ do_uninstall() {
   printf '%s' "确认卸载(删除脚本/配置/历史)? (y/N) "; read -r a
   [ "$a" = "y" ] || { say "已取消"; return; }
   remove_cron >/dev/null 2>&1
+  [ -L "$TCL_BIN" ] && rm -f "$TCL_BIN"
   rm -f "$BIN"; rm -rf "$CONF_DIR" "$LOG_DIR" "$WORK" "$LAST_DIR"
   ok "已卸载"
 }
@@ -744,8 +796,9 @@ menu() {
     say "   8) 开启 / 关闭 上传测试"
     say "   9) 清空历史记录"
     say "  10) 查看当前状态"
-    say "  11) 检查并升级脚本"
-    say "  12) 卸载"
+    say "  11) 开启 / 关闭 快捷命令 tcl（当前 $(shortcut_state)）"
+    say "  12) 检查并升级脚本"
+    say "  13) 卸载"
     say "   0) 退出"
     printf '\n请输入选项: '
     read -r c || { say ""; exit 0; }
@@ -760,7 +813,8 @@ menu() {
       8) toggle_upload ;;
       9) clear_history ;;
       10) status ;;
-      11) do_upgrade
+      11) toggle_shortcut ;;
+      12) do_upgrade
           # 升级成功后直接用新版本重启，避免仍留在旧菜单（旧进程内存里还是旧代码）
           if [ "${UPGRADED:-0}" = "1" ] && [ -x "$BIN" ]; then
             say ""
@@ -768,7 +822,7 @@ menu() {
             sleep 1
             exec "$BIN"
           fi ;;
-      12) do_uninstall ;;
+      13) do_uninstall ;;
       0|q|Q) say "再见"; exit 0 ;;
       *) err "无效选项" ;;
     esac
@@ -781,6 +835,7 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
 
 用法:
   tclsnsm                 进入交互菜单
+  tcl                     快捷命令（等价 tclsnsm，菜单 11 可关闭）
   tclsnsm test            静默测速一次
   tclsnsm tick            到期判断后测速（cron 每分钟调用）
   tclsnsm diag            限速诊断（内网 / 公网 / 推特 CDN 对比）
