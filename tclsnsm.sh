@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.3.0"
+VERSION="2.3.1"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -216,6 +216,9 @@ load_conf() {
   #   relay   = 境内前置中转机（广州中转247）
   #   留空则由位置推断：境外→landing，境内→relay；可在 config 里覆盖
   case "${ROLE:-}" in landing|relay) : ;; *) ROLE="" ;; esac
+  # SELF_NAME：给本机起个名字（如 香港节点180），只用于展示，
+  # 与 nodes.conf 里的“对端名称”区分开，避免把两台机器的名字看混
+  SELF_NAME="${SELF_NAME:-}"
   ensure_shortcut
 }
 
@@ -276,6 +279,8 @@ ENABLE_UPLOAD=$ENABLE_UPLOAD
 ENABLE_SHORTCUT=$ENABLE_SHORTCUT
 # ROLE: landing(境外落地/出口机) 或 relay(境内前置中转机)，留空=按位置推断
 ROLE=$ROLE
+# SELF_NAME: 本机名称（如 香港节点180），仅用于展示
+SELF_NAME=$SELF_NAME
 EOF
 }
 
@@ -1526,15 +1531,16 @@ last_run_desc() {
 status() {
   load_conf
   title "当前状态"
+  printf '  %-16s %s\n' "本机名称:" "${SELF_NAME:-未设置（tclsnsm name 香港节点180 可设置）}"
   printf '  %-16s %s\n' "服务器位置:" "$MODE"
   printf '  %-16s %s（%s）\n' "本机角色:" "$(role_name)" "$(my_role)"
   nodes_load
   if [ "${#NODE_NAMES[@]}" -gt 0 ]; then
     local i p=""
     for i in "${!NODE_NAMES[@]}"; do p="$p ${NODE_NAMES[$i]}(${NODE_IPS[$i]})"; done
-    printf '  %-16s %s\n' "链路节点:" "${p# }"
+    printf '  %-16s %s\n' "对端节点:" "${p# }（菜单 6 里测的就是它）"
   else
-    printf '  %-16s %s\n' "链路节点:" "未配置（菜单 6 → 2 添加）"
+    printf '  %-16s %s\n' "对端节点:" "未配置（菜单 6 → 2 添加）"
   fi
   printf '  %-16s %s 分钟\n' "测速间隔:" "$INTERVAL"
   printf '  %-16s %s\n' "上传测试:" "始终开启"
@@ -1743,6 +1749,7 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
   tclsnsm agent --peer IP 本机当测速服务端（供对端测你，等价 node-agent.sh）
   tclsnsm agent --uninstall  卸载服务端与防火墙规则
   tclsnsm trace <IP>      打印到目标 IP 的逐跳路径（看回程时在对端跑）
+  tclsnsm name <名称>     给本机起名（如 香港节点180），仅用于展示
   tclsnsm history [N]     查看最近 N 条记录（默认 60）
   tclsnsm status          查看配置与定时任务
   tclsnsm enable          开启自动测速
@@ -1833,6 +1840,9 @@ main() {
     agent)            shift; agent_mode "$@" ;;
     trace)            [ -n "${2:-}" ] || { err "用法: tclsnsm trace <IP>"; exit 1; }
                       route_trace "$2" ;;
+    name)             shift; [ -n "${1:-}" ] || { err "用法: tclsnsm name <本机名称>"; exit 1; }
+                      load_conf; SELF_NAME="$*"; save_conf
+                      ok "本机名称已设为: $SELF_NAME（只影响本机显示，不影响节点表）" ;;
     history)          load_conf; show_history "${2:-60}" ;;
     status)           status ;;
     install|--install) do_install ;;
