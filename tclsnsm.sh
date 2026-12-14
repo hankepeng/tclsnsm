@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.2.2"
+VERSION="2.2.3"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -975,9 +975,10 @@ node_probe() {
     fi
     node_advice "$avg" "$sd" "$loss" "$fwd" "$rev"
     # 给出结论；同时登记“异常节点”，供上层询问是否做深入诊断
+    # 注意 awk 的 exit 语义：exit 0 = 通过，所以条件写成「达标」而不是「不达标」
     if awk -v l="$loss" -v s="$sd" -v a="$avg" 'BEGIN{exit !(l+0<=0.5 && s+0<=5 && a+0<=50)}' \
        && { [ "$fwd" = "-" ] || [ "$rev" = "-" ] \
-            || awk -v f="$fwd" -v r="$rev" 'BEGIN{m=(f<r?f:r); exit !(m+0<50)}'; }; then
+            || awk -v f="$fwd" -v r="$rev" 'BEGIN{m=(f<r?f:r); exit !(m+0>=50)}'; }; then
       ok "  结论: 链路稳定"
     else
       warn "  结论: 存在异常，见上面的建议"
