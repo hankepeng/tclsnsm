@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.0.1"
+VERSION="2.1.2"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -114,8 +114,8 @@ init_dirs() {
 MODE=境内
 # 自动测速间隔(分钟)
 INTERVAL=60
-# 是否包含上传测试(1=包含, 0=不包含)
-ENABLE_UPLOAD=0
+# 上传测试：v2.1 起固定开启，此项仅保留兼容
+ENABLE_UPLOAD=1
 # 是否创建快捷命令 tcl(1=开启, 0=关闭)
 ENABLE_SHORTCUT=1
 EOF
@@ -195,7 +195,7 @@ load_conf() {
     * ) MODE="境内" ;;
   esac
   INTERVAL="${INTERVAL:-60}"
-  ENABLE_UPLOAD="${ENABLE_UPLOAD:-0}"
+  ENABLE_UPLOAD=1          # v2.1 起上传固定开启，不再提供开关（保留键仅为兼容旧配置）
   ENABLE_SHORTCUT="${ENABLE_SHORTCUT:-1}"   # 老配置无此项时默认开启
   ensure_shortcut
 }
@@ -386,7 +386,7 @@ seg_probe() {
     done
     wait
     out=$(cat "$tmp"/w${w}_* 2>/dev/null | awk '
-      { if ($2+0 >= 50000) { s += $1; b += $2 } }
+      { if ($2+0 >= 100000) { s += $1; b += $2 } }
       END { if (s+0 <= 0) exit 1; printf "%.2f %d", s*8/1000000, b }')
     [ -z "$out" ] && continue
     # 第 1 窗口是冷启动（TLS 握手 + 慢启动），跳过以免把预热误差当成"卡顿"
@@ -401,7 +401,10 @@ seg_probe() {
     { a[NR] = $1 }
     END {
       m = (NR % 2) ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2
-      printf "%.2f %.2f %d %.0f", m, a[1], b, n*2
+      # 最低窗口取“次低值”：单个窗口偶发抖动（连接受限/边缘切换）不代表持续卡顿，
+      # 但连续两个窗口都低就说明确实会卡。
+      w = (NR >= 3) ? a[2] : a[1]
+      printf "%.2f %.2f %d %.0f", m, w, b, n*2
     }'
 }
 
@@ -487,6 +490,11 @@ verdict() {
     pub=$(awk -v a="$cn" -v b="$os" 'BEGIN{print (a>b?a:b)}'); mid_light=20
   fi
 
+  # 参照目标掉速但推特 CDN 很快 → 说明链路正常，只是该参照目标异常，不能判“被限速”
+  # （实测 Cloudflare 目标会在分钟级掉到 1Mbps，而同一次推特可持续 700+Mbps）
+  if awk -v p="$pub" -v f="$fs" 'BEGIN{exit !(p<2 && f>=50)}'; then
+    printf '参照目标异常(其余正常)'; return
+  fi
   if awk -v t="$tx" -v p="$pub" 'BEGIN{exit !(t>=100 && p<2)}'; then
     printf '公网被限速(疑似腾讯云超额限速)'; return
   fi
@@ -545,11 +553,13 @@ exp_report() {
 # ---------------- 一次完整测速 ----------------
 run_once() {
   load_conf
-  local quiet=${1:-0} withup=${2:-$ENABLE_UPLOAD}
+  local quiet=${1:-0}
+  # v2.1：上传固定开启（用户不再需要单独开关），保留旧参数仅为命令兼容
+  local withup=1
   local tx cn os yt fs up v now fsline fsmb fss fs_v fsp fs_single fs_agg
-  local ytseg yt_worst seg fs_worst yt_retry fs_retry
+  local ytseg yt_worst seg fs_worst yt_retry fs_retry yt_ttfb fs_ttfb
 
-  [ "$quiet" = "0" ] && title "开始测速（位置: $MODE）"
+  [ "$quiet" = "0" ] && title "一键测速（位置: $MODE）"
 
   [ "$quiet" = "0" ] && say "1/6 腾讯镜像（内网基线）..."
   tx=$(dl_retry "$T_TX" 25)
@@ -578,6 +588,9 @@ run_once() {
     if [ -n "$yt" ]; then
       ok "YouTube: ${yt} Mbps（可持续）$([ "$yt_retry" = "1" ] && echo '  [已复测]')"
       [ -n "$yt_worst" ] && say "   最低窗口: ${yt_worst} Mbps   可看: $(quality "$yt" "$yt_worst")"
+      if yt_ttfb=$(ttfb_probe "$T_GT1"); then
+        say "   起播耗时: $(printf '%s' "$yt_ttfb" | awk '{print $2}') 秒（首字节 $(printf '%s' "$yt_ttfb" | awk '{print $1}') 秒）"
+      fi
     else
       warn "YouTube: 失败（Google 线路不可达）"
     fi
@@ -611,6 +624,9 @@ run_once() {
       ok "推特CDN: ${fs_v} Mbps（可持续速率，看视频按此判断）$([ "$fs_retry" = "1" ] && echo '  [已复测]')"
       [ -n "$fs_worst" ] && say "   最低窗口: ${fs_worst} Mbps   可看: $(quality "$fs_v" "$fs_worst")"
       [ -n "$fs_single" ] && say "   单流参考: ${fs_single} Mbps（样本 ${fsmb} MB / ${fss} 秒）"
+      if fs_ttfb=$(ttfb_probe "$T_FL1"); then
+        say "   起播耗时: $(printf '%s' "$fs_ttfb" | awk '{print $2}') 秒（首字节 $(printf '%s' "$fs_ttfb" | awk '{print $1}') 秒）"
+      fi
       if [ -n "$fs_worst" ] && awk -v w="$fs_worst" 'BEGIN{exit !(w<3)}'; then
         warn "最低窗口 <3Mbps → 播放中可能短暂转圈（清晰度会自动降档）"
       fi
@@ -620,14 +636,10 @@ run_once() {
   fi
 
   up="-"
-  if [ "$withup" = "1" ]; then
-    [ "$quiet" = "0" ] && say "6/6 上传测试（10MB）..."
-    up=$(up_speed) || up="-"
-    if [ "$quiet" = "0" ]; then
-      [ "$up" = "-" ] && warn "上传: 不可用（记为 -，不参与统计）" || ok "上传: ${up} Mbps"
-    fi
-  elif [ "$quiet" = "0" ]; then
-    say "6/6 上传测试: 本次跳过（菜单 8 开启，或选菜单 2 测上传）"
+  [ "$quiet" = "0" ] && say "6/6 上传测试（10MB）..."
+  up=$(up_speed) || up="-"
+  if [ "$quiet" = "0" ]; then
+    [ "$up" = "-" ] && warn "上传: 不可用（记为 -，不参与统计）" || ok "上传: ${up} Mbps"
   fi
 
   [ -z "$tx" ] && tx="-"
@@ -859,13 +871,6 @@ set_mode() {
   fi
 }
 
-toggle_upload() {
-  load_conf
-  if [ "$ENABLE_UPLOAD" = "1" ]; then ENABLE_UPLOAD=0; else ENABLE_UPLOAD=1; fi
-  save_conf
-  ok "上传测试: $([ "$ENABLE_UPLOAD" = "1" ] && echo 已开启 || echo 已关闭)"
-}
-
 last_run_desc() {
   local last now diff
   last=$(cat "$LASTFILE" 2>/dev/null)
@@ -886,7 +891,7 @@ status() {
   title "当前状态"
   printf '  %-16s %s\n' "服务器位置:" "$MODE"
   printf '  %-16s %s 分钟\n' "测速间隔:" "$INTERVAL"
-  printf '  %-16s %s\n' "上传测试:" "$([ "$ENABLE_UPLOAD" = "1" ] && echo 开启 || echo 关闭)"
+  printf '  %-16s %s\n' "上传测试:" "始终开启"
   printf '  %-16s %s\n' "快捷命令:" "$(shortcut_state)$([ -L "$TCL_BIN" ] && echo "（tcl 可用）" || echo "（tcl 未创建）")"
   printf '  %-16s %s\n' "自动测速:" "$(cron_enabled && echo "已开启（每 ${INTERVAL} 分钟）" || echo 未开启)"
   printf '  %-16s %s\n' "上次自动测速:" "$(last_run_desc)"
@@ -1034,37 +1039,29 @@ menu() {
     printf '%s\n'   "${C}${B}└────────────────────────────────────────────────┘${R}"
     printf '  %s\n' "位置: $MODE   自动测速: $(cron_enabled && echo "每 ${INTERVAL} 分钟" || echo 关闭)"
     say ""
-    say "   1) 立即测速（下载，含推特 CDN）"
-    say "   2) 立即测速（下载 + 上传）"
-    say "   3) 限速诊断（推荐，判断是否被官方限速）"
-    say "   4) 体验实测（推特/油管：卡不卡、能看多清晰）"
-    say "   5) 查看历史记录"
-    say "   6) 设置自动测速间隔（当前 ${INTERVAL} 分钟）"
-    say "   7) 开启 / 关闭 自动测速"
-    say "   8) 设置服务器位置（境内 / 境外）"
-    say "   9) 开启 / 关闭 上传测试"
-    say "  10) 清空历史记录"
-    say "  11) 查看当前状态"
-    say "  12) 开启 / 关闭 快捷命令 tcl（当前 $(shortcut_state)）"
-    say "  13) 检查并升级脚本"
-    say "  14) 卸载"
+    say "   1) 一键测速（下载 + 上传 + 推特/油管体验，写入历史）"
+    say "   2) 查看历史记录"
+    say "   3) 设置自动测速间隔（当前 ${INTERVAL} 分钟）"
+    say "   4) 开启 / 关闭 自动测速"
+    say "   5) 设置服务器位置（境内 / 境外）"
+    say "   6) 清空历史记录"
+    say "   7) 查看当前状态"
+    say "   8) 开启 / 关闭 快捷命令 tcl（当前 $(shortcut_state)）"
+    say "   9) 检查并升级脚本"
+    say "  10) 卸载"
     say "   0) 退出"
     printf '\n请输入选项: '
     read -r c || { say ""; exit 0; }
     case "$c" in
-      1) run_once 0 0 ;;
-      2) run_once 0 1 ;;
-      3) diag ;;
-      4) exp_report ;;
-      5) printf '查看最近几条? (默认 60): '; read -r n; show_history "${n:-60}" ;;
-      6) set_interval ;;
-      7) if cron_enabled; then remove_cron; else install_cron; fi ;;
-      8) set_mode ;;
-      9) toggle_upload ;;
-      10) clear_history ;;
-      11) status ;;
-      12) toggle_shortcut ;;
-      13) do_upgrade
+      1) run_once 0 ;;
+      2) printf '查看最近几条? (默认 60): '; read -r n; show_history "${n:-60}" ;;
+      3) set_interval ;;
+      4) if cron_enabled; then remove_cron; else install_cron; fi ;;
+      5) set_mode ;;
+      6) clear_history ;;
+      7) status ;;
+      8) toggle_shortcut ;;
+      9) do_upgrade
           # 升级成功后直接用新版本重启，避免仍留在旧菜单（旧进程内存里还是旧代码）
           if [ "${UPGRADED:-0}" = "1" ] && [ -x "$BIN" ]; then
             say ""
@@ -1072,7 +1069,7 @@ menu() {
             sleep 1
             exec "$BIN"
           fi ;;
-      14) do_uninstall ;;
+      10) do_uninstall ;;
       0|q|Q) say "再见"; exit 0 ;;
       *) err "无效选项" ;;
     esac
@@ -1084,12 +1081,12 @@ usage() {
 tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
 
 用法:
-  tclsnsm                 进入交互菜单
-  tcl                     快捷命令（等价 tclsnsm，菜单 11 可关闭）
-  tclsnsm test            静默测速一次
+  tclsnsm                 进入交互菜单（菜单 1 = 一键测速）
+  tcl                     快捷命令（等价 tclsnsm，菜单 8 可关闭）
+  tclsnsm test            一键测速一次（下载 + 上传 + 体验，写入历史）
   tclsnsm tick            到期判断后测速（cron 每分钟调用）
   tclsnsm diag            限速诊断（内网 / 公网 / 推特 CDN 对比）
-  tclsnsm exp             体验实测（推特/油管：卡不卡、能看多清晰）
+  tclsnsm exp             体验实测详版（推特/油管：卡不卡、能看多清晰）
   tclsnsm history [N]     查看最近 N 条记录（默认 60）
   tclsnsm status          查看配置与定时任务
   tclsnsm enable          开启自动测速
@@ -1098,6 +1095,10 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
   tclsnsm install         安装到 /usr/local/bin/tclsnsm
   tclsnsm uninstall       卸载
   tclsnsm --help          显示本帮助
+
+说明:
+  · 上传测试已固定开启，无需单独开关
+  · 菜单 1 与自动测速的结果都会写入历史记录（同一份文件）
 
 位置模式:
   境内  公网参照 = max(国内镜像, Cloudflare)；轻度受限阈值 20Mbps
