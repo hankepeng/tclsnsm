@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.2.1"
+VERSION="2.2.2"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -784,14 +784,41 @@ node_deploy_cmd() {
     warn "无法自动识别本机公网 IP，请把下面命令里的 <本机公网IP> 换成本机的公网地址再执行"
     peer="<本机公网IP>"
   fi
-  say "${B}在【$name / $ip】上执行下面这条命令开启测速环境：${R}"
-  printf '  curl -fsSL %s | bash -s -- --peer %s --port %s\n' "$NODE_AGENT_URL" "$peer" "$port"
+  say "${B}在【$name / $ip】上准备测速环境（两种方式，任选其一）：${R}"
   say ""
-  say "  国内机器下载慢时可用镜像（内容相同）："
-  printf '  curl -fsSL https://ghfast.top/%s | bash -s -- --peer %s --port %s\n' "$NODE_AGENT_URL" "$peer" "$port"
+  say "  A. 对端已装 tclsnsm（推荐：之后它也能反过来测本机、看回程路由）"
+  printf '     sudo tclsnsm agent --peer %s --port %s\n' "$peer" "$port"
   say ""
-  say "  会自动安装 iperf3 + 开机自启，并只允许本机 $peer 连接 $port（其它来源丢弃）。"
-  say "  卸载: 把上面命令末尾的 --peer ... 换成 --uninstall"
+  say "  B. 对端不想装 tclsnsm：直接跑一次性脚本（不安装任何东西）"
+  printf '     curl -fsSL %s | bash -s -- --peer %s --port %s\n' "$NODE_AGENT_URL" "$peer" "$port"
+  printf '     # 国内下载慢改镜像：curl -fsSL https://ghfast.top/%s | bash -s -- --peer %s --port %s\n' \
+    "$NODE_AGENT_URL" "$peer" "$port"
+  say ""
+  say "  两者都会：安装 iperf3 + 开机自启，并只允许本机 $peer 连接 $port（其它来源丢弃）。"
+  say "  卸载: tclsnsm agent --uninstall   或  node-agent.sh --uninstall"
+}
+
+# tclsnsm agent [--peer IP] [--port P] [--uninstall]
+# 让“对端只装 tclsnsm”也能当测速服务端：内部下载 node-agent.sh 并执行，
+# 保持单一实现（node-agent.sh），tclsnsm 只负责取镜像与转发参数。
+agent_mode() {
+  need_root || return 1
+  need_curl || return 1
+  local tmp url rc
+  tmp=$(mktemp) || { err "创建临时文件失败"; return 1; }
+  say "为节点测试准备 iperf3 服务端 ..."
+  for url in "$NODE_AGENT_URL" $(for m in $UPGRADE_MIRRORS; do printf '%s%s ' "$m" "$NODE_AGENT_URL"; done); do
+    if curl -fsSL --connect-timeout 8 --max-time 45 -A "$UA" -o "$tmp" "$url" 2>/dev/null \
+       && bash -n "$tmp" 2>/dev/null; then
+      bash "$tmp" "$@"; rc=$?
+      rm -f "$tmp"
+      return "$rc"
+    fi
+  done
+  rm -f "$tmp"
+  err "下载 node-agent.sh 失败（GitHub 与镜像都不可达）"
+  say "  可手动执行: curl -fsSL $NODE_AGENT_URL | bash -s -- $*"
+  return 1
 }
 
 node_add() {
@@ -947,11 +974,14 @@ node_probe() {
       printf '  吞吐: 本机→对端 %s Mbps | 对端→本机 %s Mbps\n' "$fwd" "$rev"
     fi
     node_advice "$avg" "$sd" "$loss" "$fwd" "$rev"
-    # 给出结论
-    if awk -v l="$loss" -v s="$sd" -v a="$avg" 'BEGIN{exit !(l+0<=0.5 && s+0<=5 && a+0<=50)}'; then
+    # 给出结论；同时登记“异常节点”，供上层询问是否做深入诊断
+    if awk -v l="$loss" -v s="$sd" -v a="$avg" 'BEGIN{exit !(l+0<=0.5 && s+0<=5 && a+0<=50)}' \
+       && { [ "$fwd" = "-" ] || [ "$rev" = "-" ] \
+            || awk -v f="$fwd" -v r="$rev" 'BEGIN{m=(f<r?f:r); exit !(m+0<50)}'; }; then
       ok "  结论: 链路稳定"
     else
       warn "  结论: 存在异常，见上面的建议"
+      ANOM_IDX+=("$idx")
     fi
   fi
 }
@@ -1013,9 +1043,10 @@ node_deep() {
     warn "   本机公网 IP 识别失败，下面的命令请把 <本机公网IP> 替换后使用"
     peer_ip="<本机公网IP>"
   fi
-  say "   在 $ip 上执行（只读，不安装任何东西）："
-  printf "   bash -c 't=%s; command -v mtr >/dev/null && mtr -rwzc 20 \$t || (command -v traceroute >/dev/null && traceroute -n \$t || ping -c 20 \$t)'\n" "$peer_ip"
-  say "   对端也装了 tclsnsm 时更简单：直接在它上面跑 tclsnsm node 测本机，双向数值交叉验证。"
+  say "   在 $ip 上执行（二选一，都是只读）："
+  say "     A. 对端已装 tclsnsm:  sudo tclsnsm trace $peer_ip"
+  printf "     B. 对端没装:  bash -c 't=%s; command -v mtr >/dev/null && mtr -rwzc 20 \$t || (command -v traceroute >/dev/null && traceroute -n \$t || ping -c 20 \$t)'\n" "$peer_ip"
+  say "   对端也装了 tclsnsm 时，还可直接在它上面跑 tclsnsm node 测本机，双向数值交叉验证。"
 
   say ""
   say "5) 结论"
@@ -1071,22 +1102,84 @@ nodes_probe_all() {
   fi
 }
 
+# 清掉长耗时操作期间被缓冲的按键。
+# 否则用户等不及多按几次回车，菜单会连着重绘好几屏（v2.2.1 的“菜单重复出现”）。
+# 只在交互终端清理，管道/脚本输入不受影响。
+drain_input() {
+  [ -t 0 ] || return 0
+  local t
+  while read -r -t 0.05 -n 1 t 2>/dev/null; do :; done
+}
+
+# 测试节点：先快速测（延迟+双向吞吐+建议），发现异常再问是否深入诊断。
+# v2.2.2 起把原来的 5/6/7 合并为一个入口，菜单更短。
+node_test_flow() {
+  local i sel
+  local -a idxs=()
+  nodes_load
+  if [ "${#NODE_NAMES[@]}" -eq 0 ]; then
+    warn "尚未添加节点（选 2 添加，如广州中转机 114.132.168.247）"
+    return 0
+  fi
+  if [ "${#NODE_NAMES[@]}" -eq 1 ]; then
+    idxs=(0)
+  else
+    say ""
+    for i in "${!NODE_NAMES[@]}"; do
+      printf '  %d) %-14s %s\n' $((i+1)) "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}"
+    done
+    printf '测试第几个? (回车=全部): '
+    read -r sel || return 0
+    case "$sel" in
+      '') for i in "${!NODE_NAMES[@]}"; do idxs+=("$i"); done ;;
+      *[!0-9]*) err "请输入序号"; return 0 ;;
+      *) if [ "$sel" -ge 1 ] && [ "$sel" -le "${#NODE_NAMES[@]}" ]; then
+           idxs=("$((sel-1))")
+         else
+           err "序号超出范围"; return 0
+         fi ;;
+    esac
+  fi
+
+  ANOM_IDX=()
+  for i in "${idxs[@]}"; do node_probe "$i" 1; done
+  drain_input
+
+  say ""
+  if [ "${#ANOM_IDX[@]}" -eq 0 ]; then
+    say "提示: 节点测试结果不写入历史；如需入库请用菜单 1 一键测速。"
+    return 0
+  fi
+  printf '%s' "发现异常，是否继续深入诊断（3 轮双向 + 重传 + 路径）? (y/N): "
+  read -r sel || sel=""
+  drain_input
+  if [ "$sel" = "y" ] || [ "$sel" = "Y" ]; then
+    for i in "${ANOM_IDX[@]}"; do node_deep "$i"; done
+  else
+    say "已跳过深入诊断（可再选 5 重测）。"
+  fi
+  say ""
+  say "提示: 测试与深入诊断结果都不写入历史；入库请用菜单 1 一键测速。"
+}
+
 node_menu() {
   load_conf
-  local c i sel
+  local c i show=1
   while true; do
     nodes_load
-    printf '\n%s\n' "${B}节点测试（本机 ⇄ 中转/落地 链路质量）${R}"
-    say "  1) 查看节点列表（$((${#NODE_NAMES[@]})) 个）"
-    say "  2) 添加节点"
-    say "  3) 删除节点"
-    say "  4) 显示部署命令（给对端执行）"
-    say "  5) 测试指定节点（延迟 + 双向吞吐 + 建议）"
-    say "  6) 测试全部节点"
-    say "  7) 深入诊断（不对称 / 间歇坍缩 / 去程路径 + 回程命令）"
-    say "  0) 返回"
+    # 菜单只在“处理完一个选项后”重绘：空回车只重新提示，避免刷屏
+    if [ "$show" = "1" ]; then
+      printf '\n%s\n' "${B}节点测试（本机 ⇄ 中转/落地 链路质量）${R}"
+      say "  1) 查看节点列表（$((${#NODE_NAMES[@]})) 个）"
+      say "  2) 添加节点（自动给出对端部署命令）"
+      say "  3) 删除节点"
+      say "  4) 显示部署命令（对端装 tclsnsm 或一次性脚本）"
+      say "  5) 测试节点（可选单个/全部，异常可继续深入诊断）"
+      say "  0) 返回"
+      show=0
+    fi
     printf '\n请输入选项: '
-    read -r c || return 0
+    if ! read -r c; then say ""; return 0; fi
     case "$c" in
       1)
         if [ "${#NODE_NAMES[@]}" -eq 0 ]; then
@@ -1097,69 +1190,21 @@ node_menu() {
             printf '  %d) %-14s %-16s 延迟端口 %s  iperf3 %s\n' \
               $((i+1)) "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}" "${NODE_TCP[$i]}" "${NODE_IPF[$i]}"
           done
-        fi ;;
-      2) node_add ;;
-      3) node_del ;;
+        fi
+        show=1 ;;
+      2) node_add; show=1 ;;
+      3) node_del; show=1 ;;
       4)
         if [ "${#NODE_NAMES[@]}" -eq 0 ]; then warn "尚未添加节点"; else
           for i in "${!NODE_NAMES[@]}"; do
             node_deploy_cmd "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}" "${NODE_IPF[$i]}"
           done
-        fi ;;
-      5)
-        if [ "${#NODE_NAMES[@]}" -eq 0 ]; then
-          warn "尚未添加节点（选 2 添加，如广州中转机 114.132.168.247）"
-        elif [ "${#NODE_NAMES[@]}" -eq 1 ]; then
-          node_probe 0 1
-        else
-          say ""
-          for i in "${!NODE_NAMES[@]}"; do
-            printf '  %d) %-14s %s\n' $((i+1)) "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}"
-          done
-          printf '测试第几个? (回车=全部): '; read -r sel
-          case "$sel" in
-            '') for i in "${!NODE_NAMES[@]}"; do node_probe "$i" 1; done ;;
-            *[!0-9]*) err "请输入序号" ;;
-            *) if [ "$sel" -ge 1 ] && [ "$sel" -le "${#NODE_NAMES[@]}" ]; then
-                 node_probe "$((sel-1))" 1
-               else
-                 err "序号超出范围"
-               fi ;;
-          esac
         fi
-        say ""
-        say "提示: 节点测试结果不写入历史；如需入库请用菜单 1 一键测速。" ;;
-      6)
-        if [ "${#NODE_NAMES[@]}" -eq 0 ]; then warn "尚未添加节点"; else
-          for i in "${!NODE_NAMES[@]}"; do node_probe "$i" 1; done
-          say ""
-          say "提示: 节点测试结果不写入历史；如需入库请用菜单 1 一键测速。"
-        fi ;;
-      7)
-        if [ "${#NODE_NAMES[@]}" -eq 0 ]; then
-          warn "尚未添加节点（选 2 添加）"
-        elif [ "${#NODE_NAMES[@]}" -eq 1 ]; then
-          node_deep 0
-        else
-          say ""
-          for i in "${!NODE_NAMES[@]}"; do
-            printf '  %d) %-14s %s\n' $((i+1)) "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}"
-          done
-          printf '诊断第几个? : '; read -r sel
-          case "$sel" in
-            *[!0-9]*|'') err "请输入序号" ;;
-            *) if [ "$sel" -ge 1 ] && [ "$sel" -le "${#NODE_NAMES[@]}" ]; then
-                 node_deep "$((sel-1))"
-               else
-                 err "序号超出范围"
-               fi ;;
-          esac
-        fi
-        say ""
-        say "提示: 深入诊断结果不写入历史。" ;;
+        show=1 ;;
+      5) node_test_flow; show=1 ;;
       0|q|Q) return 0 ;;
-      '') : ;;          # 直接回车：只刷新菜单，不报“无效选项”
-      *) err "无效选项" ;;
+      '') : ;;          # 空回车：只重新提示，不重绘整屏
+      *) err "无效选项"; show=1 ;;
     esac
   done
 }
@@ -1595,6 +1640,9 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
   tclsnsm diag            限速诊断（内网 / 公网 / 推特 CDN 对比）
   tclsnsm exp             体验实测详版（推特/油管：卡不卡、能看多清晰）
   tclsnsm node            节点测试（中转机/落地机 链路质量，不写入历史）
+  tclsnsm agent --peer IP 本机当测速服务端（供对端测你，等价 node-agent.sh）
+  tclsnsm agent --uninstall  卸载服务端与防火墙规则
+  tclsnsm trace <IP>      打印到目标 IP 的逐跳路径（看回程时在对端跑）
   tclsnsm history [N]     查看最近 N 条记录（默认 60）
   tclsnsm status          查看配置与定时任务
   tclsnsm enable          开启自动测速
@@ -1611,11 +1659,15 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
 自定义节点（菜单 6）:
   可以在任意一台机器上添加对端服务器（如广州中转机），测量本机到它的
   延迟分布与双向吞吐，判断这条中转链路是否稳定。延迟探测只需对端端口可连；
-  吞吐测量需在对端执行一次部署命令（自动安装 iperf3 + 仅放行本机 IP）。
+  吞吐测量需在对端准备 iperf3 服务端，二选一：
+    A. 对端已装 tclsnsm: sudo tclsnsm agent --peer <本机IP> --port 5201
+    B. 对端没装: 直接跑一次性脚本（不安装）
+       curl -fsSL $NODE_AGENT_URL | bash -s -- --peer <本机IP>
   节点测试结果不写入历史；一键测速会把“节点”列一并写入历史。
   “节点”列取值 = 每个节点 min(本机→对端, 对端→本机)，再对多节点取平均。
-  菜单 6 → 7 深入诊断：双向 3 轮看是否间歇坍缩、TCP 重传判断丢包还是限速、
-  打印去程逐跳，并给出“在对端只读执行”的回程探测命令（回程只能在对端看）。
+  菜单 6 → 5 测出异常时可选“继续深入诊断”：双向 3 轮看是否间歇坍缩、
+  TCP 重传判断丢包还是限速、打印去程逐跳，并给出回程探测命令。
+  回程只能在对端看：已装 tclsnsm 直接 sudo tclsnsm trace <本机IP>。
 
 位置模式:
   境内  公网参照 = max(国内镜像, Cloudflare)；轻度受限阈值 20Mbps
@@ -1678,6 +1730,9 @@ main() {
     diag)             diag ;;
     exp|experience)   exp_report ;;
     node|nodes)       node_menu ;;
+    agent)            shift; agent_mode "$@" ;;
+    trace)            [ -n "${2:-}" ] || { err "用法: tclsnsm trace <IP>"; exit 1; }
+                      route_trace "$2" ;;
     history)          load_conf; show_history "${2:-60}" ;;
     status)           status ;;
     install|--install) do_install ;;
