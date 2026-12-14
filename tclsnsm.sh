@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.2.0"
+VERSION="2.2.1"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -603,7 +603,7 @@ run_once() {
     elif [ "$nod" = "-" ]; then
       warn "   节点吞吐测不出（对端未部署 iperf3，或端口被防火墙拦住）"
     else
-      ok "节点: ${nod} Mbps（各节点双向较小值的平均）"
+      ok "节点: ${nod} Mbps（每个节点取 min(本机→对端, 对端→本机)，再平均）"
     fi
   }
 
@@ -844,22 +844,52 @@ node_del() {
   ok "已删除"
 }
 
-# iperf3 双向吞吐（3 秒 × 4 流），输出 "正向 反向"（Mbps，失败为 -）
+# 单方向 iperf3 吞吐（3 秒 × 4 流，跳过首秒预热），输出 Mbps（失败为 -）
 # 注意: 必须按 "Mbits/sec" 定位取前一个字段。
 #       SUM sender 行的倒数第二个字段是重传数（不是速率），早期取 $(NF-1) 会得出荒唐值。
+# 方向: fwd = 本机→对端（本机上传/发流）；rev = 对端→本机（本机下载/收流）
+iperf_dir() {
+  local ip=$1 port=$2 dir=$3 flag="" v
+  command -v iperf3 >/dev/null 2>&1 || { printf '%s' "-"; return 1; }
+  [ "$dir" = "rev" ] && flag="-R"
+  v=$(iperf3 -c "$ip" -p "$port" -t 3 -P 4 -O 1 -f m $flag --connect-timeout 3000 2>/dev/null \
+      | awk '/SUM/ && /receiver/ { for(i=1;i<=NF;i++) if($i=="Mbits/sec") v=$(i-1) } END{print v}')
+  case "$v" in ''|*[!0-9.]*) printf '%s' "-" ;; *) printf '%s' "$v" ;; esac
+}
+
+# 双向吞吐，输出 "上 下"（Mbps，失败为 -）
 node_iperf() {
   local ip=$1 port=$2 fwd rev
   command -v iperf3 >/dev/null 2>&1 || { printf '%s' "- -"; return 1; }
-  # 正向：取接收端速率（发送端在丢包时会虚高/为 0）
-  fwd=$(iperf3 -c "$ip" -p "$port" -t 3 -P 4 -O 1 -f m --connect-timeout 3000 2>/dev/null \
-        | awk '/SUM/ && /receiver/ { for(i=1;i<=NF;i++) if($i=="Mbits/sec") v=$(i-1) } END{print v}')
+  fwd=$(iperf_dir "$ip" "$port" fwd)   # 本机→对端
   sleep 1
-  # 反向：本机作为接收端，同样取 receiver 行
-  rev=$(iperf3 -c "$ip" -p "$port" -t 3 -P 4 -O 1 -f m -R --connect-timeout 3000 2>/dev/null \
-        | awk '/SUM/ && /receiver/ { for(i=1;i<=NF;i++) if($i=="Mbits/sec") v=$(i-1) } END{print v}')
-  case "$fwd" in ''|*[!0-9.]*) fwd="-" ;; esac
-  case "$rev" in ''|*[!0-9.]*) rev="-" ;; esac
+  rev=$(iperf_dir "$ip" "$port" rev)   # 对端→本机
   printf '%s %s' "$fwd" "$rev"
+}
+
+# 系统级 TCP 重传段数快照（用于判断“是丢包还是单纯限速”）
+snmp_retrans() {
+  awk '/^Tcp:/{
+    if (h == 0) { for (i = 1; i <= NF; i++) idx[$i] = i; h = 1 }
+    else { print $(idx["RetransSegs"]) + 0; exit }
+  }' /proc/net/snmp 2>/dev/null
+}
+
+# 打印到对端的逐跳路径（去程）：mtr > traceroute > tracepath > ping
+route_trace() {
+  local ip=$1
+  if command -v mtr >/dev/null 2>&1; then
+    mtr -n -r -w -c 8 "$ip" 2>/dev/null | sed -n '1,16p'
+  elif command -v traceroute >/dev/null 2>&1; then
+    traceroute -n -w 2 -q 2 -m 16 "$ip" 2>/dev/null | sed -n '1,18p'
+  elif command -v tracepath >/dev/null 2>&1; then
+    tracepath -n "$ip" 2>/dev/null | sed -n '1,16p'
+  elif command -v ping >/dev/null 2>&1; then
+    ping -n -c 10 -W 2 "$ip" 2>/dev/null | tail -3
+  else
+    say "   （本机无 mtr/traceroute/tracepath/ping，跳过路径探测）"
+    return 1
+  fi
 }
 
 node_advice() {
@@ -868,8 +898,14 @@ node_advice() {
   awk -v a="$sd" 'BEGIN{exit !(a+0>10)}' && warn "  建议: 抖动 ±${sd}ms 偏大 → 视频易降码率，可对出口做 SQM 整形"
   awk -v a="$avg" 'BEGIN{exit !(a+0>80)}' && warn "  建议: 平均延迟 ${avg}ms 偏高 → 路径绕远，查回程路由或改用内网直连"
   if [ "$fwd" != "-" ] && [ "$rev" != "-" ]; then
-    awk -v f="$fwd" -v r="$rev" 'BEGIN{exit !(f+0>0 && r+0>0 && (f>3*r || r>3*f))}' && \
-      warn "  建议: 双向带宽差异过大（正 ${fwd} / 反 ${rev} Mbps）→ 路由不对称，需查反向出口"
+    # 分清“哪个方向慢”，否则只说“不对称”用户没法定位
+    if awk -v f="$fwd" -v r="$rev" 'BEGIN{exit !(f+0>0 && r+0>0 && r>3*f)}'; then
+      warn "  建议: 本机→对端仅 ${fwd} Mbps，对端→本机 ${rev} Mbps"
+      warn "        → 慢的是【本机上传/对端入向】：查本机出口拥塞、对端入向整形(cake/htb)或云防火墙"
+    elif awk -v f="$fwd" -v r="$rev" 'BEGIN{exit !(f+0>0 && r+0>0 && f>3*r)}'; then
+      warn "  建议: 对端→本机仅 ${rev} Mbps，本机→对端 ${fwd} Mbps"
+      warn "        → 慢的是【对端上传/本机入向】：查对端出口、本机入向整形或回程线路"
+    fi
     awk -v f="$fwd" -v r="$rev" 'BEGIN{m=(f<r?f:r); exit !(m+0<50)}' && \
       warn "  建议: 双向较小值仅 ${fwd}/${rev} Mbps → 带宽不足，检查套餐峰值或中间限速"
   fi
@@ -908,7 +944,7 @@ node_probe() {
       warn "  吞吐: 测不出（对端未部署 iperf3，或端口 $ipf 被防火墙拦住）"
       say  "        在对端执行部署命令即可（菜单 6 → 4 查看命令）"
     else
-      printf '  吞吐: 正向 %s Mbps | 反向 %s Mbps\n' "$fwd" "$rev"
+      printf '  吞吐: 本机→对端 %s Mbps | 对端→本机 %s Mbps\n' "$fwd" "$rev"
     fi
     node_advice "$avg" "$sd" "$loss" "$fwd" "$rev"
     # 给出结论
@@ -917,6 +953,96 @@ node_probe() {
     else
       warn "  结论: 存在异常，见上面的建议"
     fi
+  fi
+}
+
+# 深入诊断：双向不对称 / 间歇坍缩。
+# 本机侧能自动做的都做（双向下行多轮、TCP 重传计数、去程逐跳）；
+# 回程每一跳只能在对端观察，因此这里只生成一条对端“只读”命令，不需登录对端。
+node_deep() {
+  local idx=$1
+  local name=${NODE_NAMES[$idx]} ip=${NODE_IPS[$idx]}
+  local tcp=${NODE_TCP[$idx]} ipf=${NODE_IPF[$idx]}
+  local i fwd rev fs="" rs="" fmin fmax rmin rmax ra a b d peer_ip
+  say ""
+  say "${B}[$name] $ip  深入诊断${R}   延迟端口 $tcp   iperf3 端口 $ipf"
+  if ! command -v iperf3 >/dev/null 2>&1; then
+    err "本机未安装 iperf3，无法做吞吐诊断（apt install iperf3）"
+    return 1
+  fi
+
+  say ""
+  say "1) 双向吞吐 × 3 轮（区分“持续限速”与“分钟级坍缩”）"
+  for i in 1 2 3; do
+    fwd=$(iperf_dir "$ip" "$ipf" fwd)
+    sleep 1
+    rev=$(iperf_dir "$ip" "$ipf" rev)
+    [ "$i" -lt 3 ] && sleep 1
+    printf '   第%d轮: 本机→对端 %s | 对端→本机 %s（Mbps）\n' "$i" "$fwd" "$rev"
+    fs="$fs $fwd"; rs="$rs $rev"
+  done
+  fmin=$(printf '%s\n' $fs | awk '$1 ~ /^[0-9.]+$/ {if(!n||$1<m)m=$1; n++} END{if(n)print m}')
+  fmax=$(printf '%s\n' $fs | awk '$1 ~ /^[0-9.]+$/ {if(!n||$1>m)m=$1; n++} END{if(n)print m}')
+  rmin=$(printf '%s\n' $rs | awk '$1 ~ /^[0-9.]+$/ {if(!n||$1<m)m=$1; n++} END{if(n)print m}')
+  rmax=$(printf '%s\n' $rs | awk '$1 ~ /^[0-9.]+$/ {if(!n||$1>m)m=$1; n++} END{if(n)print m}')
+
+  say ""
+  say "2) 丢包证据（本机整机口径的 TCP 重传段数，仅采集“本机→对端”这一轮）"
+  a=$(snmp_retrans)
+  fwd=$(iperf_dir "$ip" "$ipf" fwd)
+  b=$(snmp_retrans)
+  if [ -n "$a" ] && [ -n "$b" ] && [ "$b" -ge "$a" ] 2>/dev/null; then
+    d=$((b - a))
+    if [ "$d" -gt 0 ]; then
+      warn "   本轮重传 ${d} 段 → 该方向确有丢包（不是单纯限速）"
+    else
+      ok "   本轮无重传 → 该方向不丢包，慢更像是被限速/整形或单流拥塞"
+    fi
+  else
+    say "   （读不到 /proc/net/snmp，跳过）"
+  fi
+
+  say ""
+  say "3) 去程路径（本机 → 对端，逐跳延迟/丢包）"
+  route_trace "$ip" || true
+
+  say ""
+  say "4) 回程路径（对端 → 本机）：回程只能在【对端】观察，本脚本不登录对端"
+  peer_ip=$(my_public_ip)
+  if [ "$peer_ip" = "-" ]; then
+    warn "   本机公网 IP 识别失败，下面的命令请把 <本机公网IP> 替换后使用"
+    peer_ip="<本机公网IP>"
+  fi
+  say "   在 $ip 上执行（只读，不安装任何东西）："
+  printf "   bash -c 't=%s; command -v mtr >/dev/null && mtr -rwzc 20 \$t || (command -v traceroute >/dev/null && traceroute -n \$t || ping -c 20 \$t)'\n" "$peer_ip"
+  say "   对端也装了 tclsnsm 时更简单：直接在它上面跑 tclsnsm node 测本机，双向数值交叉验证。"
+
+  say ""
+  say "5) 结论"
+  # 间歇坍缩：同一方向多轮差异 ≥3 倍
+  ra=$(awk -v a="$fmin" -v b="$fmax" 'BEGIN{if(a+0>0&&b+0>0){r=b/a; if(r>=3) print "1"}}')
+  if [ "$ra" = "1" ]; then
+    warn "   间歇坍缩: 本机→对端 在 ${fmin}~${fmax} Mbps 之间跳变（≥3 倍）"
+    warn "   → 典型跨境拥塞/QoS 抽样，非套餐固定限速；脚本侧无法修复，优先换线路或错峰"
+  fi
+  ra=$(awk -v a="$rmin" -v b="$rmax" 'BEGIN{if(a+0>0&&b+0>0){r=b/a; if(r>=3) print "1"}}')
+  if [ "$ra" = "1" ]; then
+    warn "   间歇坍缩: 对端→本机 在 ${rmin}~${rmax} Mbps 之间跳变（≥3 倍）"
+    warn "   → 同上，属线路侧抽样，换线路/错峰；可先看下面回程逐跳定位是哪一段"
+  fi
+  if [ -n "$fmin" ] && [ -n "$rmin" ]; then
+    # 不对称用“各自最好的一轮”比较：坍缩会让最小值偏低，拿最小值比会误判成路由不对称
+    if awk -v f="$fmax" -v r="$rmax" 'BEGIN{exit !(f+0>0 && r+0>0 && r>3*f)}'; then
+      warn "   方向不对称: 本机→对端最好 ${fmax} Mbps，对端→本机最好 ${rmax} Mbps"
+      warn "   → 弱在上行（本机出口 / 对端入向整形）"
+    elif awk -v f="$fmax" -v r="$rmax" 'BEGIN{exit !(f+0>0 && r+0>0 && f>3*r)}'; then
+      warn "   方向不对称: 对端→本机最好 ${rmax} Mbps，本机→对端最好 ${fmax} Mbps"
+      warn "   → 弱在下行（对端出口 / 本机入向整形）"
+    else
+      ok "   双向量级接近，无明显路由不对称"
+    fi
+  else
+    warn "   有方向测不出吞吐，无法判断不对称（先确认对端 tclnode 服务与端口）"
   fi
 }
 
@@ -936,7 +1062,7 @@ nodes_probe_all() {
       continue
     fi
     v=$(awk -v a="$fwd" -v b="$rev" 'BEGIN{x=(a=="-"||a+0<=0)?b:((b=="-"||b+0<=0)?a:(a<b?a:b)); printf "%.2f", x}')
-    printf '%s Mbps（正 %s / 反 %s）\n' "$v" "$fwd" "$rev" >&2
+    printf '%s Mbps（本机→对端 %s / 对端→本机 %s）\n' "$v" "$fwd" "$rev" >&2
     sum=$(awk -v s="$sum" -v v="$v" 'BEGIN{printf "%.2f", s+v}')
     cnt=$((cnt + 1))
   done
@@ -957,6 +1083,7 @@ node_menu() {
     say "  4) 显示部署命令（给对端执行）"
     say "  5) 测试指定节点（延迟 + 双向吞吐 + 建议）"
     say "  6) 测试全部节点"
+    say "  7) 深入诊断（不对称 / 间歇坍缩 / 去程路径 + 回程命令）"
     say "  0) 返回"
     printf '\n请输入选项: '
     read -r c || return 0
@@ -1008,6 +1135,28 @@ node_menu() {
           say ""
           say "提示: 节点测试结果不写入历史；如需入库请用菜单 1 一键测速。"
         fi ;;
+      7)
+        if [ "${#NODE_NAMES[@]}" -eq 0 ]; then
+          warn "尚未添加节点（选 2 添加）"
+        elif [ "${#NODE_NAMES[@]}" -eq 1 ]; then
+          node_deep 0
+        else
+          say ""
+          for i in "${!NODE_NAMES[@]}"; do
+            printf '  %d) %-14s %s\n' $((i+1)) "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}"
+          done
+          printf '诊断第几个? : '; read -r sel
+          case "$sel" in
+            *[!0-9]*|'') err "请输入序号" ;;
+            *) if [ "$sel" -ge 1 ] && [ "$sel" -le "${#NODE_NAMES[@]}" ]; then
+                 node_deep "$((sel-1))"
+               else
+                 err "序号超出范围"
+               fi ;;
+          esac
+        fi
+        say ""
+        say "提示: 深入诊断结果不写入历史。" ;;
       0|q|Q) return 0 ;;
       '') : ;;          # 直接回车：只刷新菜单，不报“无效选项”
       *) err "无效选项" ;;
@@ -1464,6 +1613,9 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
   延迟分布与双向吞吐，判断这条中转链路是否稳定。延迟探测只需对端端口可连；
   吞吐测量需在对端执行一次部署命令（自动安装 iperf3 + 仅放行本机 IP）。
   节点测试结果不写入历史；一键测速会把“节点”列一并写入历史。
+  “节点”列取值 = 每个节点 min(本机→对端, 对端→本机)，再对多节点取平均。
+  菜单 6 → 7 深入诊断：双向 3 轮看是否间歇坍缩、TCP 重传判断丢包还是限速、
+  打印去程逐跳，并给出“在对端只读执行”的回程探测命令（回程只能在对端看）。
 
 位置模式:
   境内  公网参照 = max(国内镜像, Cloudflare)；轻度受限阈值 20Mbps
