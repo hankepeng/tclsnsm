@@ -30,11 +30,12 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.1.5"
+VERSION="2.2.0"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
 HIST="$LOG_DIR/history.tsv"
+NODES="$CONF_DIR/nodes.conf"     # 自定义节点(中转机/落地机) 列表
 LAST_DIR="/var/lib/tclsnsm"
 LASTFILE="$LAST_DIR/lastrun"
 BIN="/usr/local/bin/tclsnsm"
@@ -65,6 +66,9 @@ T_UP="${T_UP:-https://speed.cloudflare.com/__up}"
 PROJECT_URL="${PROJECT_URL:-https://github.com/hankepeng/tclsnsm}"
 UPGRADE_URL="${UPGRADE_URL:-https://raw.githubusercontent.com/hankepeng/tclsnsm/main/tclsnsm.sh}"
 UPGRADE_MIRRORS="${UPGRADE_MIRRORS:- https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/}"
+# 节点测速环境（在对端机器上执行的一键部署脚本）
+NODE_AGENT_URL="${NODE_AGENT_URL:-https://raw.githubusercontent.com/hankepeng/tclsnsm/main/node-agent.sh}"
+NODE_IPERF_PORT="${NODE_IPERF_PORT:-5201}"
 
 UA="Mozilla/5.0 (X11; Linux x86_64) tclsnsm/$VERSION"
 MIN_BYTES=80000          # 单目标最少字节, 低于视为失败
@@ -128,43 +132,53 @@ EOF
 }
 
 hist_header() {
-  printf '%s\n' "#时间	位置	腾讯镜像(Mbps)	国内镜像(Mbps)	Cloudflare(Mbps)	YouTube(Mbps)	推特(Fastly)	上传(Mbps)	推特样本(MB)	推特耗时(s)	判定"
+  printf '%s\n' "#时间	位置	腾讯镜像(Mbps)	国内镜像(Mbps)	节点(Mbps)	Cloudflare(Mbps)	YouTube(Mbps)	推特(Fastly)	上传(Mbps)	推特样本(MB)	推特耗时(s)	判定"
 }
 
-# 历史格式迁移: 7列(1.0.x) / 8列(1.1.x) / 10列(1.2.x) -> 11列(1.3.0+, 新增 YouTube)
+HIST_HDR_FIELDS='"#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","节点(Mbps)","Cloudflare(Mbps)","YouTube(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"'
+
+# 历史格式迁移: 7 / 8 / 10 / 11 列 -> 12 列(2.2.0+, 新增“节点”列)
 migrate_hist() {
   local hdr ncol
   hdr=$(head -1 "$HIST" 2>/dev/null)
   if [ -z "$hdr" ]; then hist_header > "$HIST"; return 0; fi
 
-  # 已是最新 11 列格式：只做位置中文化
+  # 已是最新 12 列格式：只做位置中文化
   case "$hdr" in
-    *YouTube*) normalize_modes; return 0 ;;
+    *节点*) normalize_modes; return 0 ;;
   esac
 
   ncol=$(printf '%s' "$hdr" | awk -F'\t' '{print NF}')
   case "$ncol" in
+    11)
+      # 2.0.x~2.1.x: 在“国内镜像”后插入“节点”列
+      awk -F'\t' -v OFS='\t' -v H="$HIST_HDR_FIELDS" '
+        /^#/ {print H; next}
+        NF>=11 {print $1,mode($2),$3,$4,"-",$5,$6,$7,$8,$9,$10,$11}
+        function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
+      ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
+      ;;
     10)
-      # 1.2.x: 在 Cloudflare 后插入 YouTube 列
-      awk -F'\t' -v OFS='\t' '
-        /^#/ {print "#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","Cloudflare(Mbps)","YouTube(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
-        NF>=10 {print $1,mode($2),$3,$4,$5,"-",$6,$7,$8,$9,$10}
+      # 1.2.x: 无 YouTube，插入 节点 + YouTube
+      awk -F'\t' -v OFS='\t' -v H="$HIST_HDR_FIELDS" '
+        /^#/ {print H; next}
+        NF>=10 {print $1,mode($2),$3,$4,"-",$5,"-",$6,$7,$8,$9,$10}
         function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
       ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
       ;;
     8)
       # 1.1.x
-      awk -F'\t' -v OFS='\t' '
-        /^#/ {print "#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","Cloudflare(Mbps)","YouTube(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
-        NF>=8 {print $1,mode($2),$3,$4,$5,"-",$6,$7,"-","-",$8}
+      awk -F'\t' -v OFS='\t' -v H="$HIST_HDR_FIELDS" '
+        /^#/ {print H; next}
+        NF>=8 {print $1,mode($2),$3,$4,"-",$5,"-",$6,$7,"-","-",$8}
         function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
       ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
       ;;
     *)
       # 1.0.x (7 列: 时间/位置/腾讯/国内/推特/上传/判定)
-      awk -F'\t' -v OFS='\t' '
-        /^#/ {print "#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","Cloudflare(Mbps)","YouTube(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"; next}
-        NF>=7 {print $1,mode($2),$3,$4,"-","-",$5,$6,"-","-",$7}
+      awk -F'\t' -v OFS='\t' -v H="$HIST_HDR_FIELDS" '
+        /^#/ {print H; next}
+        NF>=7 {print $1,mode($2),$3,$4,"-","-","-",$5,$6,"-","-",$7}
         function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
       ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
       ;;
@@ -557,15 +571,15 @@ run_once() {
   # v2.1：上传固定开启（用户不再需要单独开关），保留旧参数仅为命令兼容
   local withup=1
   local tx cn os yt fs up v now fsline fsmb fss fs_v fsp fs_single fs_agg
-  local ytseg yt_worst seg fs_worst yt_retry fs_retry yt_ttfb fs_ttfb
+  local ytseg yt_worst seg fs_worst yt_retry fs_retry yt_ttfb fs_ttfb nod
 
   [ "$quiet" = "0" ] && title "一键测速（位置: $MODE）"
 
-  [ "$quiet" = "0" ] && say "1/6 腾讯镜像（内网基线）..."
+  [ "$quiet" = "0" ] && say "1/7 腾讯镜像（内网基线）..."
   tx=$(dl_retry "$T_TX" 25)
   [ "$quiet" = "0" ] && { [ -n "$tx" ] && ok "腾讯镜像: ${tx} Mbps" || warn "腾讯镜像: 失败"; }
 
-  [ "$quiet" = "0" ] && say "2/6 国内公共镜像..."
+  [ "$quiet" = "0" ] && say "2/7 国内公共镜像..."
   cn=$(dl_retry "$T_CN" 25)
   [ "$quiet" = "0" ] && {
     if [ -n "$cn" ]; then
@@ -578,11 +592,26 @@ run_once() {
     fi
   }
 
-  [ "$quiet" = "0" ] && say "3/6 Cloudflare..."
+  # 3/7 节点：本机到自定义节点（如广州中转机）的链路带宽
+  [ "$quiet" = "0" ] && say "3/7 节点（本机 ⇄ 中转/落地）..."
+  # 明细走 stderr；静默模式(自动测速)下丢弃，避免 cron 邮件里全是过程行
+  if [ "$quiet" = "0" ]; then nod=$(nodes_probe_all); else nod=$(nodes_probe_all 2>/dev/null); fi
+  [ "$quiet" = "0" ] && {
+    nodes_load
+    if [ "${#NODE_NAMES[@]}" -eq 0 ]; then
+      say "   未配置节点，已跳过（菜单 6 → 2 可添加，如广州中转机 IP）"
+    elif [ "$nod" = "-" ]; then
+      warn "   节点吞吐测不出（对端未部署 iperf3，或端口被防火墙拦住）"
+    else
+      ok "节点: ${nod} Mbps（各节点双向较小值的平均）"
+    fi
+  }
+
+  [ "$quiet" = "0" ] && say "4/7 Cloudflare..."
   os=$(dl_retry "$T_OS" 20)
   [ "$quiet" = "0" ] && { [ -n "$os" ] && ok "Cloudflare: ${os} Mbps" || warn "Cloudflare: 失败"; }
 
-  [ "$quiet" = "0" ] && say "4/6 YouTube（Google CDN，分段模拟）..."
+  [ "$quiet" = "0" ] && say "5/7 YouTube（Google CDN，分段模拟）..."
   # v2.0：不再取单次峰值，改测“可持续速率 + 最低窗口”，更贴近播放器实际表现
   if ytseg=$(seg_probe_best "$T_GT1" "$T_GT2" "$T_GT3" "$T_GT4"); then
     yt=$(printf '%s' "$ytseg" | awk '{print $1}')
@@ -605,7 +634,7 @@ run_once() {
     fi
   }
 
-  [ "$quiet" = "0" ] && say "5/6 推特（Fastly CDN，4 路并发 + 单流参考）..."
+  [ "$quiet" = "0" ] && say "6/7 推特（Fastly CDN，4 路并发 + 单流参考）..."
   # v2.0：单流仅作“样本/耗时”记录与参考；历史值改用分段模拟的可持续速率，
   # 因为播放器是“多连接 + 边下边播”，峰值再高也可能中途卡。
   fsline=$(fastly_speed)
@@ -645,7 +674,7 @@ run_once() {
   fi
 
   up="-"
-  [ "$quiet" = "0" ] && say "6/6 上传测试（10MB）..."
+  [ "$quiet" = "0" ] && say "7/7 上传测试（10MB）..."
   up=$(up_speed) || up="-"
   if [ "$quiet" = "0" ]; then
     [ "$up" = "-" ] && warn "上传: 不可用（记为 -，不参与统计）" || ok "上传: ${up} Mbps"
@@ -656,11 +685,13 @@ run_once() {
   [ -z "$yt" ] && yt="-"
   [ -z "$os" ] && os="-"
   [ -z "$fs_v" ] && fs_v="-"
+  [ -z "$nod" ] && nod="-"
   v=$(verdict "$tx" "$cn" "$os" "$fs_v")
   now=$(date '+%Y-%m-%d %H:%M:%S')
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$now" "$MODE" "$tx" "$cn" "$os" "$yt" "$fs_v" "$up" "$fsmb" "$fss" "$v" >> "$HIST"
+  # 12 列: 时间 位置 腾讯 国内 节点 Cloudflare YouTube 推特 上传 样本 耗时 判定
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$now" "$MODE" "$tx" "$cn" "$nod" "$os" "$yt" "$fs_v" "$up" "$fsmb" "$fss" "$v" >> "$HIST"
 
   if [ "$quiet" = "0" ]; then
     printf '\n%s\n' "${B}结论: ${v}${R}"
@@ -670,6 +701,318 @@ run_once() {
     esac
     ok "已记录到 $HIST"
   fi
+}
+
+# ---------------- 自定义节点（中转机 / 落地机 互联质量）----------------
+# 目的: 测量本机 ⇄ 任意一台服务器(如广州中转机) 的“延迟分布 + 双向吞吐”，
+#       判断这条中转链路稳不稳，并给出优化建议。
+# 数据: /etc/tclsnsm/nodes.conf   每行 "名称|IP|延迟探测端口|iperf3端口"
+# 说明: 延迟探测只需对端端口可连(如 vless 的 50004、或 SSH 22)，无需部署；
+#       吞吐测量需要在对端跑一次 node-agent.sh 开启 iperf3 服务。
+
+my_public_ip() {
+  local ip
+  ip=$(curl -s --max-time 6 -A "$UA" https://ipv4.icanhazip.com 2>/dev/null | tr -d '\r\n')
+  case "$ip" in ''|*[!0-9.]*) ip=$(curl -s --max-time 6 -A "$UA" https://api.ipify.org 2>/dev/null | tr -d '\r\n') ;; esac
+  case "$ip" in ''|*[!0-9.]*) ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1); exit}') ;; esac
+  printf '%s' "${ip:--}"
+}
+
+# 严格校验 IPv4（4 段、每段 0~255），避免把 1.2.3 或 1.2.3.4.5 写进节点表
+valid_ipv4() {
+  local ip=$1 o
+  case "$ip" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+  [ "$(printf '%s' "$ip" | awk -F. '{print NF}')" = "4" ] || return 1
+  for o in $(printf '%s' "$ip" | tr '.' ' '); do
+    case "$o" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$o" -le 255 ] 2>/dev/null || return 1
+  done
+  return 0
+}
+
+nodes_load() {
+  NODE_NAMES=(); NODE_IPS=(); NODE_TCP=(); NODE_IPF=()
+  [ -f "$NODES" ] || return 0
+  local n i t p
+  while IFS='|' read -r n i t p; do
+    case "$n" in ''|'#'*) continue ;; esac
+    [ -z "$i" ] && continue
+    NODE_NAMES+=("$n"); NODE_IPS+=("$i")
+    NODE_TCP+=("${t:-22}"); NODE_IPF+=("${p:-$NODE_IPERF_PORT}")
+  done < "$NODES"
+}
+
+# TCP 握手延迟统计（纯 bash /dev/tcp，无第三方依赖）
+# 输出: "min avg p95 p99 stdev loss%"（毫秒）
+tcp_lat() {
+  local ip=$1 port=$2 n=${3:-20} i t0 t1 f
+  f=$(mktemp) || return 1
+  for i in $(seq 1 "$n"); do
+    t0=$(date +%s%N)
+    if timeout 2 bash -c "exec 3<>/dev/tcp/${ip}/${port}" 2>/dev/null; then
+      t1=$(date +%s%N)
+      echo $(( (t1 - t0) / 1000 )) >> "$f"
+    else
+      echo 0 >> "$f"
+    fi
+    sleep 0.05
+  done
+  awk '{ if($1+0>0){ k++; a[k]=$1; s+=$1 } }
+    END{
+      tot=NR
+      if (k+0==0) { print "0 0 0 0 0 100"; exit }
+      for(i=1;i<=k;i++) for(j=i+1;j<=k;j++) if(a[j]<a[i]){t=a[i];a[i]=a[j];a[j]=t}
+      avg=s/k
+      for(i=1;i<=k;i++){ d=a[i]-avg; v+=d*d }
+      sd=sqrt(v/k)
+      p95=a[int(k*0.95)+(k*0.95>int(k*0.95)?1:0)]
+      if (p95+0==0) p95=a[k]
+      p99=a[int(k*0.99)+(k*0.99>int(k*0.99)?1:0)]
+      if (p99+0==0) p99=a[k]
+      printf "%.1f %.1f %.1f %.1f %.1f %.1f", a[1]/1000, avg/1000, p95/1000, p99/1000, sd/1000, (tot-k)*100/tot
+    }' "$f"
+  rm -f "$f"
+}
+
+# 打印“给对端执行”的部署命令
+node_deploy_cmd() {
+  local name=$1 ip=$2 port=$3 peer
+  peer=$(my_public_ip)
+  say ""
+  if [ "$peer" = "-" ] || ! valid_ipv4 "$peer"; then
+    # 探测不到本机公网 IP 时不能静默生成 --peer -（对端会直接报错）
+    warn "无法自动识别本机公网 IP，请把下面命令里的 <本机公网IP> 换成本机的公网地址再执行"
+    peer="<本机公网IP>"
+  fi
+  say "${B}在【$name / $ip】上执行下面这条命令开启测速环境：${R}"
+  printf '  curl -fsSL %s | bash -s -- --peer %s --port %s\n' "$NODE_AGENT_URL" "$peer" "$port"
+  say ""
+  say "  国内机器下载慢时可用镜像（内容相同）："
+  printf '  curl -fsSL https://ghfast.top/%s | bash -s -- --peer %s --port %s\n' "$NODE_AGENT_URL" "$peer" "$port"
+  say ""
+  say "  会自动安装 iperf3 + 开机自启，并只允许本机 $peer 连接 $port（其它来源丢弃）。"
+  say "  卸载: 把上面命令末尾的 --peer ... 换成 --uninstall"
+}
+
+node_add() {
+  local name ip tcp ipf i dup=0
+  nodes_load
+  say ""
+  say "添加节点（用于测本机到中转机/落地机的链路质量）"
+  printf '  名称(如 gz-relay): '; read -r name
+  case "$name" in ''|*'|'*) err "名称不能为空，也不能包含 |"; return ;; esac
+  for i in "${!NODE_NAMES[@]}"; do
+    [ "${NODE_NAMES[$i]}" = "$name" ] && dup=1
+  done
+  [ "$dup" = "1" ] && { err "名称 $name 已存在"; return; }
+  printf '  对端 IP: '; read -r ip
+  valid_ipv4 "$ip" || { err "IP 格式不正确（需为 4 段 IPv4，如 114.132.168.247）"; return; }
+  for i in "${!NODE_IPS[@]}"; do
+    [ "${NODE_IPS[$i]}" = "$ip" ] && { err "该 IP 已存在（节点 ${NODE_NAMES[$i]}），无需重复添加"; return; }
+  done
+  printf '  延迟探测端口(对端已开放的端口，如 50004 或 22)：'; read -r tcp
+  tcp=${tcp:-22}
+  case "$tcp" in ''|*[!0-9]*) err "端口必须是数字"; return ;; esac
+  [ "$tcp" -ge 1 ] && [ "$tcp" -le 65535 ] || { err "端口必须在 1~65535 之间"; return; }
+  printf '  iperf3 端口(默认 %s，回车即可)：' "$NODE_IPERF_PORT"; read -r ipf
+  ipf=${ipf:-$NODE_IPERF_PORT}
+  case "$ipf" in ''|*[!0-9]*) err "端口必须是数字"; return ;; esac
+  [ "$ipf" -ge 1 ] && [ "$ipf" -le 65535 ] || { err "端口必须在 1~65535 之间"; return; }
+  printf '%s|%s|%s|%s\n' "$name" "$ip" "$tcp" "$ipf" >> "$NODES"
+  ok "已添加: $name ($ip)"
+  node_deploy_cmd "$name" "$ip" "$ipf"
+}
+
+node_del() {
+  nodes_load
+  [ "${#NODE_NAMES[@]}" -eq 0 ] && { warn "尚未添加节点"; return; }
+  local i n a
+  say ""
+  for i in "${!NODE_NAMES[@]}"; do
+    printf '  %d) %-14s %s\n' $((i+1)) "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}"
+  done
+  printf '删除第几个? (回车取消): '; read -r n
+  case "$n" in ''|*[!0-9]*) say "已取消"; return ;; esac
+  [ "$n" -ge 1 ] && [ "$n" -le "${#NODE_NAMES[@]}" ] || { err "序号超出范围"; return; }
+  printf '确认删除 %s (%s)? (y/N) ' "${NODE_NAMES[$((n-1))]}" "${NODE_IPS[$((n-1))]}"; read -r a
+  [ "$a" = "y" ] || { say "已取消"; return; }
+  : > "$NODES"
+  for i in "${!NODE_NAMES[@]}"; do
+    [ "$((i+1))" = "$n" ] && continue
+    printf '%s|%s|%s|%s\n' "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}" "${NODE_TCP[$i]}" "${NODE_IPF[$i]}" >> "$NODES"
+  done
+  ok "已删除"
+}
+
+# iperf3 双向吞吐（3 秒 × 4 流），输出 "正向 反向"（Mbps，失败为 -）
+# 注意: 必须按 "Mbits/sec" 定位取前一个字段。
+#       SUM sender 行的倒数第二个字段是重传数（不是速率），早期取 $(NF-1) 会得出荒唐值。
+node_iperf() {
+  local ip=$1 port=$2 fwd rev
+  command -v iperf3 >/dev/null 2>&1 || { printf '%s' "- -"; return 1; }
+  # 正向：取接收端速率（发送端在丢包时会虚高/为 0）
+  fwd=$(iperf3 -c "$ip" -p "$port" -t 3 -P 4 -O 1 -f m --connect-timeout 3000 2>/dev/null \
+        | awk '/SUM/ && /receiver/ { for(i=1;i<=NF;i++) if($i=="Mbits/sec") v=$(i-1) } END{print v}')
+  sleep 1
+  # 反向：本机作为接收端，同样取 receiver 行
+  rev=$(iperf3 -c "$ip" -p "$port" -t 3 -P 4 -O 1 -f m -R --connect-timeout 3000 2>/dev/null \
+        | awk '/SUM/ && /receiver/ { for(i=1;i<=NF;i++) if($i=="Mbits/sec") v=$(i-1) } END{print v}')
+  case "$fwd" in ''|*[!0-9.]*) fwd="-" ;; esac
+  case "$rev" in ''|*[!0-9.]*) rev="-" ;; esac
+  printf '%s %s' "$fwd" "$rev"
+}
+
+node_advice() {
+  local avg=$1 sd=$2 loss=$3 fwd=$4 rev=$5
+  awk -v a="$loss" 'BEGIN{exit !(a+0>1)}' && warn "  建议: 丢包 ${loss}% 偏高 → 跨境线路质量差，优先换线路/联系运营商"
+  awk -v a="$sd" 'BEGIN{exit !(a+0>10)}' && warn "  建议: 抖动 ±${sd}ms 偏大 → 视频易降码率，可对出口做 SQM 整形"
+  awk -v a="$avg" 'BEGIN{exit !(a+0>80)}' && warn "  建议: 平均延迟 ${avg}ms 偏高 → 路径绕远，查回程路由或改用内网直连"
+  if [ "$fwd" != "-" ] && [ "$rev" != "-" ]; then
+    awk -v f="$fwd" -v r="$rev" 'BEGIN{exit !(f+0>0 && r+0>0 && (f>3*r || r>3*f))}' && \
+      warn "  建议: 双向带宽差异过大（正 ${fwd} / 反 ${rev} Mbps）→ 路由不对称，需查反向出口"
+    awk -v f="$fwd" -v r="$rev" 'BEGIN{m=(f<r?f:r); exit !(m+0<50)}' && \
+      warn "  建议: 双向较小值仅 ${fwd}/${rev} Mbps → 带宽不足，检查套餐峰值或中间限速"
+  fi
+}
+
+# node_probe <索引> [1=详细]
+node_probe() {
+  local idx=$1 detail=${2:-0}
+  local name=${NODE_NAMES[$idx]} ip=${NODE_IPS[$idx]}
+  local tcp=${NODE_TCP[$idx]} ipf=${NODE_IPF[$idx]}
+  local lat min avg p95 p99 sd loss fwd="-" rev="-"
+  say ""
+  say "${B}[$name] $ip${R}   延迟端口 $tcp   iperf3 端口 $ipf"
+  lat=$(tcp_lat "$ip" "$tcp" 20)
+  min=$(printf '%s' "$lat" | awk '{print $1}')
+  avg=$(printf '%s' "$lat" | awk '{print $2}')
+  p95=$(printf '%s' "$lat" | awk '{print $3}')
+  p99=$(printf '%s' "$lat" | awk '{print $4}')
+  sd=$(printf '%s' "$lat" | awk '{print $5}')
+  loss=$(printf '%s' "$lat" | awk '{print $6}')
+  printf '  延迟: 平均 %s ms | p95 %s | p99 %s | 抖动 ±%s ms | 丢包 %s%%\n' \
+    "$avg" "$p95" "$p99" "$sd" "$loss"
+  # 100% 连不上往往不是“链路差”，而是探测端口没开（TCP 握手探测的前提）
+  if awk -v l="$loss" 'BEGIN{exit !(l+0>=99.9)}'; then
+    warn "延迟探测端口 tcp/$tcp 完全连不上 → 换一个对端已开放的端口（如 SSH 22），或检查云防火墙"
+  elif awk -v l="$loss" 'BEGIN{exit !(l+0>0)}'; then
+    warn "有 $loss% 的探测连不上（端口时通时不通，可能是对方限速/防火墙丢包）"
+  fi
+  if [ "$detail" = "1" ]; then
+    printf '  吞吐: 测量中（3 秒 × 4 流，双向）...\n'
+    local r
+    r=$(node_iperf "$ip" "$ipf")
+    fwd=$(printf '%s' "$r" | awk '{print $1}')
+    rev=$(printf '%s' "$r" | awk '{print $2}')
+    if [ "$fwd" = "-" ] && [ "$rev" = "-" ]; then
+      warn "  吞吐: 测不出（对端未部署 iperf3，或端口 $ipf 被防火墙拦住）"
+      say  "        在对端执行部署命令即可（菜单 6 → 4 查看命令）"
+    else
+      printf '  吞吐: 正向 %s Mbps | 反向 %s Mbps\n' "$fwd" "$rev"
+    fi
+    node_advice "$avg" "$sd" "$loss" "$fwd" "$rev"
+    # 给出结论
+    if awk -v l="$loss" -v s="$sd" -v a="$avg" 'BEGIN{exit !(l+0<=0.5 && s+0<=5 && a+0<=50)}'; then
+      ok "  结论: 链路稳定"
+    else
+      warn "  结论: 存在异常，见上面的建议"
+    fi
+  fi
+}
+
+# 一键测速用：所有节点快速探测，输出“平均带宽”数值（失败为 -）
+nodes_probe_all() {
+  nodes_load
+  [ "${#NODE_NAMES[@]}" -eq 0 ] && { printf '%s' "-"; return 0; }
+  local i r fwd rev v sum=0 cnt=0
+  for i in "${!NODE_NAMES[@]}"; do
+    # 明细走 stderr，stdout 只留最终数值，避免被命令替换吞掉
+    printf '   · %s (%s) ... ' "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}" >&2
+    r=$(node_iperf "${NODE_IPS[$i]}" "${NODE_IPF[$i]}")
+    fwd=$(printf '%s' "$r" | awk '{print $1}')
+    rev=$(printf '%s' "$r" | awk '{print $2}')
+    if [ "$fwd" = "-" ] && [ "$rev" = "-" ]; then
+      printf '吞吐不可测（对端未部署 iperf3）\n' >&2
+      continue
+    fi
+    v=$(awk -v a="$fwd" -v b="$rev" 'BEGIN{x=(a=="-"||a+0<=0)?b:((b=="-"||b+0<=0)?a:(a<b?a:b)); printf "%.2f", x}')
+    printf '%s Mbps（正 %s / 反 %s）\n' "$v" "$fwd" "$rev" >&2
+    sum=$(awk -v s="$sum" -v v="$v" 'BEGIN{printf "%.2f", s+v}')
+    cnt=$((cnt + 1))
+  done
+  if [ "$cnt" -eq 0 ]; then printf '%s' "-"; else
+    awk -v s="$sum" -v c="$cnt" 'BEGIN{printf "%.2f", s/c}'
+  fi
+}
+
+node_menu() {
+  load_conf
+  local c i sel
+  while true; do
+    nodes_load
+    printf '\n%s\n' "${B}节点测试（本机 ⇄ 中转/落地 链路质量）${R}"
+    say "  1) 查看节点列表（$((${#NODE_NAMES[@]})) 个）"
+    say "  2) 添加节点"
+    say "  3) 删除节点"
+    say "  4) 显示部署命令（给对端执行）"
+    say "  5) 测试指定节点（延迟 + 双向吞吐 + 建议）"
+    say "  6) 测试全部节点"
+    say "  0) 返回"
+    printf '\n请输入选项: '
+    read -r c || return 0
+    case "$c" in
+      1)
+        if [ "${#NODE_NAMES[@]}" -eq 0 ]; then
+          warn "尚未添加节点（选 2 添加，如广州中转机 114.132.168.247）"
+        else
+          say ""
+          for i in "${!NODE_NAMES[@]}"; do
+            printf '  %d) %-14s %-16s 延迟端口 %s  iperf3 %s\n' \
+              $((i+1)) "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}" "${NODE_TCP[$i]}" "${NODE_IPF[$i]}"
+          done
+        fi ;;
+      2) node_add ;;
+      3) node_del ;;
+      4)
+        if [ "${#NODE_NAMES[@]}" -eq 0 ]; then warn "尚未添加节点"; else
+          for i in "${!NODE_NAMES[@]}"; do
+            node_deploy_cmd "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}" "${NODE_IPF[$i]}"
+          done
+        fi ;;
+      5)
+        if [ "${#NODE_NAMES[@]}" -eq 0 ]; then
+          warn "尚未添加节点（选 2 添加，如广州中转机 114.132.168.247）"
+        elif [ "${#NODE_NAMES[@]}" -eq 1 ]; then
+          node_probe 0 1
+        else
+          say ""
+          for i in "${!NODE_NAMES[@]}"; do
+            printf '  %d) %-14s %s\n' $((i+1)) "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}"
+          done
+          printf '测试第几个? (回车=全部): '; read -r sel
+          case "$sel" in
+            '') for i in "${!NODE_NAMES[@]}"; do node_probe "$i" 1; done ;;
+            *[!0-9]*) err "请输入序号" ;;
+            *) if [ "$sel" -ge 1 ] && [ "$sel" -le "${#NODE_NAMES[@]}" ]; then
+                 node_probe "$((sel-1))" 1
+               else
+                 err "序号超出范围"
+               fi ;;
+          esac
+        fi
+        say ""
+        say "提示: 节点测试结果不写入历史；如需入库请用菜单 1 一键测速。" ;;
+      6)
+        if [ "${#NODE_NAMES[@]}" -eq 0 ]; then warn "尚未添加节点"; else
+          for i in "${!NODE_NAMES[@]}"; do node_probe "$i" 1; done
+          say ""
+          say "提示: 节点测试结果不写入历史；如需入库请用菜单 1 一键测速。"
+        fi ;;
+      0|q|Q) return 0 ;;
+      '') : ;;          # 直接回车：只刷新菜单，不报“无效选项”
+      *) err "无效选项" ;;
+    esac
+  done
 }
 
 # ---------------- 历史 ----------------
@@ -691,27 +1034,27 @@ show_history() {
     function pr(s,w,  k){ if(s=="") s="-"; k=w-dw(s); if(k<0) k=0; return s sprintf("%" k "s","") }
     BEGIN{
       printf "%s", b
-      printf "%s\n", pr("时间",20) pr("位置",8) pr("腾讯",9) pr("国内",9) \
+      printf "%s\n", pr("时间",20) pr("位置",8) pr("腾讯",9) pr("国内",9) pr("节点",9) \
                      pr("Cloudflare",11) pr("推特",8) pr("YouTube",9) \
                      pr("上传",8) pr("样本",7) pr("耗时",7) "判定"
       printf "%s", r
     }
     {
-      for(i=1;i<=11;i++) if($i=="") $i="-"
-      # 存储顺序: 3腾讯 4国内 5Cloudflare 6YouTube 7推特 8上传 9样本 10耗时 11判定
-      # 显示顺序: 腾讯 国内 Cloudflare 推特 YouTube（故 6/7 需互换，勿改错）
-      printf "%s\n", pr($1,20) pr($2,8) pr($3,9) pr($4,9) \
-                     pr($5,11) pr($7,8) pr($6,9) \
-                     pr($8,8) pr($9,7) pr($10,7) $11
+      for(i=1;i<=12;i++) if($i=="") $i="-"
+      # 存储顺序: 3腾讯 4国内 5节点 6Cloudflare 7YouTube 8推特 9上传 10样本 11耗时 12判定
+      # 显示顺序: 腾讯 国内 节点 Cloudflare 推特 YouTube（故 7/8 需互换，勿改错）
+      printf "%s\n", pr($1,20) pr($2,8) pr($3,9) pr($4,9) pr($5,9) \
+                     pr($6,11) pr($8,8) pr($7,9) \
+                     pr($9,8) pr($10,7) pr($11,7) $12
     }'
   say ""
   grep -v '^#' "$HIST" | tail -n "$n" | awk -F'\t' '
     function isnum(x){return x ~ /^[0-9.]+$/}
-    {if(isnum($3)){t++;ts+=$3} if(isnum($4)){c++;cs+=$4}
-     if(isnum($5)){o++;os+=$5} if(isnum($6)){y++;ys+=$6} if(isnum($7)){f++;fs+=$7}}
-    END{printf "均值: 腾讯 %s | 国内 %s | Cloudflare %s | 推特 %s | YouTube %s Mbps\n",
-      (t?sprintf("%.2f",ts/t):"-"), (c?sprintf("%.2f",cs/c):"-"), (o?sprintf("%.2f",os/o):"-"),
-      (f?sprintf("%.2f",fs/f):"-"), (y?sprintf("%.2f",ys/y):"-")}'
+    {if(isnum($3)){t++;ts+=$3} if(isnum($4)){c++;cs+=$4} if(isnum($5)){n++;ns+=$5}
+     if(isnum($6)){o++;os+=$6} if(isnum($7)){y++;ys+=$7} if(isnum($8)){f++;fs+=$8}}
+    END{printf "均值: 腾讯 %s | 国内 %s | 节点 %s | Cloudflare %s | 推特 %s | YouTube %s Mbps\n",
+      (t?sprintf("%.2f",ts/t):"-"), (c?sprintf("%.2f",cs/c):"-"), (n?sprintf("%.2f",ns/n):"-"),
+      (o?sprintf("%.2f",os/o):"-"), (f?sprintf("%.2f",fs/f):"-"), (y?sprintf("%.2f",ys/y):"-")}'
 }
 
 clear_history() {
@@ -843,8 +1186,8 @@ diag() {
     say "参考阈值(境内): 内网 ≥100Mbps 正常；公网 <2Mbps 视为被限速。"
   fi
   say "推特参考: 单流 <3Mbps 时 1080p 会缓冲（手机看 720p 约需 2~3Mbps）；并发值才是看视频的实际能力。"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$MODE" \
-    "${tx:--}" "${cn:--}" "${os:--}" "${yt:--}" "${fs:--}" "$up" "${fsmb:--}" "${fss:--}" "$v" >> "$HIST"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$MODE" \
+    "${tx:--}" "${cn:--}" "-" "${os:--}" "${yt:--}" "${fs:--}" "$up" "${fsmb:--}" "${fss:--}" "$v" >> "$HIST"
 }
 
 # ---------------- 菜单动作 ----------------
@@ -1053,11 +1396,12 @@ menu() {
     say "   3) 设置自动测速间隔"
     say "   4) 自动测速"
     say "   5) 设置服务器位置"
-    say "   6) 清空历史记录"
-    say "   7) 查看当前状态"
-    say "   8) 快捷命令 tcl"
-    say "   9) 检查并升级脚本"
-    say "  10) 卸载"
+    say "   6) 节点测试  ← 中转机/落地机 链路质量"
+    say "   7) 清空历史记录"
+    say "   8) 查看当前状态"
+    say "   9) 快捷命令 tcl"
+    say "  10) 检查并升级脚本"
+    say "  11) 卸载"
     say "   0) 退出"
     printf '\n请输入选项: '
     read -r c || { say ""; exit 0; }
@@ -1067,10 +1411,11 @@ menu() {
       3) set_interval ;;
       4) if cron_enabled; then remove_cron; else install_cron; fi ;;
       5) set_mode ;;
-      6) clear_history ;;
-      7) status ;;
-      8) toggle_shortcut ;;
-      9) do_upgrade
+      6) node_menu ;;
+      7) clear_history ;;
+      8) status ;;
+      9) toggle_shortcut ;;
+      10) do_upgrade
           # 只要“正在运行的版本”与“已安装的版本”不一致，就立即重启到新版本，
           # 否则菜单会继续显示旧进程内存里的旧文案（曾出现升级后菜单没变的错觉）。
           local inst
@@ -1081,8 +1426,9 @@ menu() {
             sleep 1
             exec "$BIN"
           fi ;;
-      10) do_uninstall ;;
+      11) do_uninstall ;;
       0|q|Q) say "再见"; exit 0 ;;
+      '') : ;;          # 直接回车：只刷新菜单，不报“无效选项”
       *) err "无效选项" ;;
     esac
   done
@@ -1094,11 +1440,12 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
 
 用法:
   tclsnsm                 进入交互菜单（菜单 1 = 一键测速）
-  tcl                     快捷命令（等价 tclsnsm，菜单 8 可关闭）
-  tclsnsm test            一键测速一次（下载 + 上传 + 体验，写入历史）
+  tcl                     快捷命令（等价 tclsnsm，菜单 9 可关闭）
+  tclsnsm test            一键测速一次（下载 + 上传 + 体验 + 节点，写入历史）
   tclsnsm tick            到期判断后测速（cron 每分钟调用）
   tclsnsm diag            限速诊断（内网 / 公网 / 推特 CDN 对比）
   tclsnsm exp             体验实测详版（推特/油管：卡不卡、能看多清晰）
+  tclsnsm node            节点测试（中转机/落地机 链路质量，不写入历史）
   tclsnsm history [N]     查看最近 N 条记录（默认 60）
   tclsnsm status          查看配置与定时任务
   tclsnsm enable          开启自动测速
@@ -1112,6 +1459,12 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
   · 上传测试已固定开启，无需单独开关
   · 菜单 1 与自动测速的结果都会写入历史记录（同一份文件）
 
+自定义节点（菜单 6）:
+  可以在任意一台机器上添加对端服务器（如广州中转机），测量本机到它的
+  延迟分布与双向吞吐，判断这条中转链路是否稳定。延迟探测只需对端端口可连；
+  吞吐测量需在对端执行一次部署命令（自动安装 iperf3 + 仅放行本机 IP）。
+  节点测试结果不写入历史；一键测速会把“节点”列一并写入历史。
+
 位置模式:
   境内  公网参照 = max(国内镜像, Cloudflare)；轻度受限阈值 20Mbps
   境外  公网参照 = Cloudflare（回国镜像跨境慢不参与判定）；轻度受限阈值 10Mbps
@@ -1119,6 +1472,7 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
 测速目标:
   腾讯镜像   $T_TX
   国内镜像   $T_CN
+  节点       $NODES 中配置的对端（iperf3 端口默认 $NODE_IPERF_PORT）
   Cloudflare $T_OS
   YouTube    $T_GT1 ~ $T_GT4（4 个 Google CDN 目标，分段模拟）
   推特 CDN   $T_FL1 ~ $T_FL4（4 个 Fastly 目标，分段模拟）
@@ -1171,6 +1525,7 @@ main() {
     disable)          load_conf; remove_cron ;;
     diag)             diag ;;
     exp|experience)   exp_report ;;
+    node|nodes)       node_menu ;;
     history)          load_conf; show_history "${2:-60}" ;;
     status)           status ;;
     install|--install) do_install ;;
