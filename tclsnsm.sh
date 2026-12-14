@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.1.3"
+VERSION="2.1.4"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -64,7 +64,7 @@ T_UP="${T_UP:-https://speed.cloudflare.com/__up}"
 # 升级源(可用环境变量覆盖)
 PROJECT_URL="${PROJECT_URL:-https://github.com/hankepeng/tclsnsm}"
 UPGRADE_URL="${UPGRADE_URL:-https://raw.githubusercontent.com/hankepeng/tclsnsm/main/tclsnsm.sh}"
-UPGRADE_MIRRORS=" https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/"
+UPGRADE_MIRRORS="${UPGRADE_MIRRORS:- https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/}"
 
 UA="Mozilla/5.0 (X11; Linux x86_64) tclsnsm/$VERSION"
 MIN_BYTES=80000          # 单目标最少字节, 低于视为失败
@@ -1062,10 +1062,13 @@ menu() {
       7) status ;;
       8) toggle_shortcut ;;
       9) do_upgrade
-          # 升级成功后直接用新版本重启，避免仍留在旧菜单（旧进程内存里还是旧代码）
-          if [ "${UPGRADED:-0}" = "1" ] && [ -x "$BIN" ]; then
+          # 只要“正在运行的版本”与“已安装的版本”不一致，就立即重启到新版本，
+          # 否则菜单会继续显示旧进程内存里的旧文案（曾出现升级后菜单没变的错觉）。
+          local inst
+          inst=$(grep -m1 '^VERSION=' "$BIN" 2>/dev/null | cut -d'"' -f2)
+          if [ -x "$BIN" ] && [ -n "$inst" ] && [ "$inst" != "$VERSION" ]; then
             say ""
-            ok "正在启动新版本 v$(grep -m1 '^VERSION=' "$BIN" 2>/dev/null | cut -d'"' -f2) ..."
+            ok "重启到 v${inst}（原运行 v${VERSION}）..."
             sleep 1
             exec "$BIN"
           fi ;;
