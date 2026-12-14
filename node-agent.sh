@@ -135,6 +135,26 @@ command -v iperf3 >/dev/null 2>&1 || { err "iperf3 安装失败，请手动安�
 ok "iperf3: $(command -v iperf3)"
 
 # ---- 2. systemd 服务 ----
+# 常见故障：之前手工跑过 `iperf3 -s -p 5201`，端口一直被占，
+# 服务会每 3 秒重启一次并报 "Address already in use"（表现为 activating）。
+if command -v ss >/dev/null 2>&1; then
+  oldpid=$(ss -lntp 2>/dev/null | awk -v p=":${PORT}" '$4 ~ (p "$")' \
+           | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | head -1)
+  mainpid=$(systemctl show -p MainPID --value "$SVC" 2>/dev/null)
+  if [ -n "$oldpid" ] && [ "$oldpid" != "${mainpid:-0}" ]; then
+    oldcmd=$(tr '\0' ' ' < "/proc/$oldpid/cmdline" 2>/dev/null)
+    case "$oldcmd" in
+      *iperf3*)
+        warn "端口 ${PORT} 被旧的 iperf3 占用（pid ${oldpid}），先停止它"
+        kill "$oldpid" 2>/dev/null || true
+        sleep 2 ;;
+      *)
+        err "端口 ${PORT} 被其它程序占用：${oldcmd:-未知}，请先释放后重试"
+        exit 1 ;;
+    esac
+  fi
+fi
+
 log "创建服务 ${SVC}.service（端口 $PORT）..."
 cat > "/etc/systemd/system/${SVC}.service" <<EOF
 [Unit]
