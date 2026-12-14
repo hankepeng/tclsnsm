@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -405,6 +405,28 @@ seg_probe() {
     }'
 }
 
+# seg_probe_best <url1> <url2> <url3> <url4>
+# 链路会在分钟级剧烈波动（实测同一台机器推特可从 2.7 跳到 39.9 Mbps），
+# 单次采样容易把瞬时低谷写成“视频会卡”。可持续速率 <8Mbps 时自动复测一次取较高值。
+# 输出: "sustained worst bytes secs retried"(retried=1 表示做过复测)
+seg_probe_best() {
+  local a b va vb
+  a=$(seg_probe "$1" "$2" "$3" "$4") || return 1
+  va=$(printf '%s' "$a" | awk '{print $1}')
+  if awk -v v="$va" 'BEGIN{exit !(v+0 < 8)}'; then
+    if b=$(seg_probe "$1" "$2" "$3" "$4"); then
+      vb=$(printf '%s' "$b" | awk '{print $1}')
+      if awk -v x="$va" -v y="$vb" 'BEGIN{exit !(y+0 > x+0)}'; then
+        printf '%s 1' "$b"
+        return 0
+      fi
+    fi
+    printf '%s 1' "$a"
+    return 0
+  fi
+  printf '%s 0' "$a"
+}
+
 # ttfb_probe <url>  输出 "TTFB秒 首MB秒"（首MB = TTFB + 1MB/实测速率）
 # 注意：curl 被 --max-time 截断时仍会输出 -w 数据（退出码非 0），不能当失败处理
 ttfb_probe() {
@@ -487,14 +509,16 @@ exp_item() {
   local -a u=("$@")
   say ""
   say "${B}$name${R}"
-  if ! seg=$(seg_probe "${u[0]}" "${u[1]}" "${u[2]}" "${u[3]}"); then
+  if ! seg=$(seg_probe_best "${u[0]}" "${u[1]}" "${u[2]}" "${u[3]}"); then
     warn "  分段测速失败（目标不可达或被墙）"
     return 1
   fi
   sus=$(printf '%s' "$seg" | awk '{print $1}')
   worst=$(printf '%s' "$seg" | awk '{print $2}')
+  local retry
+  retry=$(printf '%s' "$seg" | awk '{print $5}')
   q=$(quality "$sus" "$worst")
-  printf '  可持续速率 : %s Mbps\n' "$sus"
+  printf '  可持续速率 : %s Mbps%s\n' "$sus" "$([ "$retry" = "1" ] && echo '   [首次偏低，已复测取高值]')"
   printf '  最低窗口   : %s Mbps  ← 决定会不会卡\n' "$worst"
   if ttfb=$(ttfb_probe "${u[0]}"); then
     printf '  起播耗时   : %s 秒（首字节 %s 秒）\n' \
@@ -523,7 +547,7 @@ run_once() {
   load_conf
   local quiet=${1:-0} withup=${2:-$ENABLE_UPLOAD}
   local tx cn os yt fs up v now fsline fsmb fss fs_v fsp fs_single fs_agg
-  local ytseg yt_worst seg fs_worst
+  local ytseg yt_worst seg fs_worst yt_retry fs_retry
 
   [ "$quiet" = "0" ] && title "开始测速（位置: $MODE）"
 
@@ -541,17 +565,18 @@ run_once() {
 
   [ "$quiet" = "0" ] && say "4/6 YouTube（Google CDN，分段模拟）..."
   # v2.0：不再取单次峰值，改测“可持续速率 + 最低窗口”，更贴近播放器实际表现
-  if ytseg=$(seg_probe "$T_GT1" "$T_GT2" "$T_GT3" "$T_GT4"); then
+  if ytseg=$(seg_probe_best "$T_GT1" "$T_GT2" "$T_GT3" "$T_GT4"); then
     yt=$(printf '%s' "$ytseg" | awk '{print $1}')
     yt_worst=$(printf '%s' "$ytseg" | awk '{print $2}')
+    yt_retry=$(printf '%s' "$ytseg" | awk '{print $5}')
   else
     yt=$(dl_retry "$T_YT" 20)
     [ -z "$yt" ] && yt=$(dl_retry "$T_YT2" 20)
-    yt_worst=""
+    yt_worst=""; yt_retry=0
   fi
   [ "$quiet" = "0" ] && {
     if [ -n "$yt" ]; then
-      ok "YouTube: ${yt} Mbps（可持续）"
+      ok "YouTube: ${yt} Mbps（可持续）$([ "$yt_retry" = "1" ] && echo '  [已复测]')"
       [ -n "$yt_worst" ] && say "   最低窗口: ${yt_worst} Mbps   可看: $(quality "$yt" "$yt_worst")"
     else
       warn "YouTube: 失败（Google 线路不可达）"
@@ -569,20 +594,21 @@ run_once() {
   else
     fs_single=""; fsmb="-"; fss="-"
   fi
-  if seg=$(seg_probe "$T_FL1" "$T_FL2" "$T_FL3" "$T_FL4"); then
+  if seg=$(seg_probe_best "$T_FL1" "$T_FL2" "$T_FL3" "$T_FL4"); then
     fs_v=$(printf '%s' "$seg" | awk '{print $1}')
     fs_worst=$(printf '%s' "$seg" | awk '{print $2}')
+    fs_retry=$(printf '%s' "$seg" | awk '{print $5}')
   else
     # 退化方案：分段测速不可用时，回落到“单流 / 4 路并发取高值”
     fsp=$(fastly_parallel)
     fs_agg=$(printf '%s' "$fsp" | awk '{print $1}')
     fs_v=$(awk -v a="$(num "$fs_single")" -v b="$(num "$fs_agg")" 'BEGIN{
       v = (a > b ? a : b); if (v <= 0) exit 1; printf "%.2f", v }') || fs_v=""
-    fs_worst=""
+    fs_worst=""; fs_retry=0
   fi
   if [ "$quiet" = "0" ]; then
     if [ -n "$fs_v" ]; then
-      ok "推特CDN: ${fs_v} Mbps（可持续速率，看视频按此判断）"
+      ok "推特CDN: ${fs_v} Mbps（可持续速率，看视频按此判断）$([ "$fs_retry" = "1" ] && echo '  [已复测]')"
       [ -n "$fs_worst" ] && say "   最低窗口: ${fs_worst} Mbps   可看: $(quality "$fs_v" "$fs_worst")"
       [ -n "$fs_single" ] && say "   单流参考: ${fs_single} Mbps（样本 ${fsmb} MB / ${fss} 秒）"
       if [ -n "$fs_worst" ] && awk -v w="$fs_worst" 'BEGIN{exit !(w<3)}'; then
