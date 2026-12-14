@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.3.2"
+VERSION="2.4.1"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -132,55 +132,102 @@ EOF
 }
 
 hist_header() {
-  printf '%s\n' "#时间	位置	腾讯镜像(Mbps)	国内镜像(Mbps)	节点(Mbps)	Cloudflare(Mbps)	YouTube(Mbps)	推特(Fastly)	上传(Mbps)	推特样本(MB)	推特耗时(s)	判定"
+  printf '%s\n' "#时间	位置	腾讯镜像(Mbps)	国内镜像(Mbps)	节点去向(Mbps)	节点回向(Mbps)	Cloudflare(Mbps)	YouTube(Mbps)	推特(Fastly)	上传(Mbps)	推特样本(MB)	推特耗时(s)	判定"
 }
 
-HIST_HDR_FIELDS='"#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","节点(Mbps)","Cloudflare(Mbps)","YouTube(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"'
+HIST_HDR_FIELDS='"#时间","位置","腾讯镜像(Mbps)","国内镜像(Mbps)","节点去向(Mbps)","节点回向(Mbps)","Cloudflare(Mbps)","YouTube(Mbps)","推特(Fastly)","上传(Mbps)","推特样本(MB)","推特耗时(s)","判定"'
 
-# 历史格式迁移: 7 / 8 / 10 / 11 列 -> 12 列(2.2.0+, 新增“节点”列)
+# 迁移前留一份备份，出错还能捞回来
+backup_hist() { [ -s "$HIST" ] && cp -f "$HIST" "$HIST.bak" 2>/dev/null; return 0; }
+
+# 历史格式迁移: 7 / 8 / 10 / 11 / 12 列 -> 13 列(2.4.0+, 节点拆成去向/回向)
+#
+# 教训（2.4.0 事故）：迁移必须“只做认得的宽度”。
+# 之前按表头列数 case，未匹配的宽度落到 7 列分支，把已经是 13 列的数据反复洗成 "-"，
+# 且表头被写成带引号的单字段，导致数据不可恢复。现在改为：
+#   1) 先看“数据行宽度”，不看表头；
+#   2) 数据已是 13 列 → 只补表头，绝不重写数据；
+#   3) 未知宽度 → 原样保留，只在缺失表头时补表头；
+#   4) 任何改写前先备份到 history.tsv.bak。
 migrate_hist() {
-  local hdr ncol
+  local dcol hdr
+  dcol=$(awk -F'\t' '!/^#/ && NF>0 {n=NF} END{print n+0}' "$HIST" 2>/dev/null)
   hdr=$(head -1 "$HIST" 2>/dev/null)
-  if [ -z "$hdr" ]; then hist_header > "$HIST"; return 0; fi
 
-  # 已是最新 12 列格式：只做位置中文化
-  case "$hdr" in
-    *节点*) normalize_modes; return 0 ;;
-  esac
+  # 空文件 → 初始化
+  if [ ! -s "$HIST" ]; then hist_header > "$HIST"; return 0; fi
 
-  ncol=$(printf '%s' "$hdr" | awk -F'\t' '{print NF}')
-  case "$ncol" in
-    11)
-      # 2.0.x~2.1.x: 在“国内镜像”后插入“节点”列
-      awk -F'\t' -v OFS='\t' -v H="$HIST_HDR_FIELDS" '
-        /^#/ {print H; next}
-        NF>=11 {print $1,mode($2),$3,$4,"-",$5,$6,$7,$8,$9,$10,$11}
+  case "${dcol:-0}" in
+    13)
+      # 已是最新数据格式：只在表头缺失/不对时补一次表头（不重写数据）
+      case "$hdr" in
+        *节点去向*) ;;
+        *)
+          backup_hist
+          { hist_header; awk -F'\t' '!/^#/' "$HIST"; } > "$HIST.new" && mv "$HIST.new" "$HIST"
+          ;;
+      esac
+      normalize_modes; return 0
+      ;;
+    12)
+      # 2.2.x~2.3.x：旧“节点”值放“节点去向”，回向记 -
+      backup_hist
+      awk -F'\t' -v OFS='\t' '
+        /^#/ {next}
+        NF>=12 {print $1,mode($2),$3,$4,$5,"-",$6,$7,$8,$9,$10,$11,$12}
         function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
       ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
+      hist_header > "$HIST.hdr" && cat "$HIST" >> "$HIST.hdr" && mv "$HIST.hdr" "$HIST"
+      ;;
+    11)
+      # 2.0.x~2.1.x：无节点列
+      backup_hist
+      awk -F'\t' -v OFS='\t' '
+        /^#/ {next}
+        NF>=11 {print $1,mode($2),$3,$4,"-","-",$5,$6,$7,$8,$9,$10,$11}
+        function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
+      ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
+      hist_header > "$HIST.hdr" && cat "$HIST" >> "$HIST.hdr" && mv "$HIST.hdr" "$HIST"
       ;;
     10)
-      # 1.2.x: 无 YouTube，插入 节点 + YouTube
-      awk -F'\t' -v OFS='\t' -v H="$HIST_HDR_FIELDS" '
-        /^#/ {print H; next}
-        NF>=10 {print $1,mode($2),$3,$4,"-",$5,"-",$6,$7,$8,$9,$10}
+      # 1.2.x: 无 YouTube
+      backup_hist
+      awk -F'\t' -v OFS='\t' '
+        /^#/ {next}
+        NF>=10 {print $1,mode($2),$3,$4,"-","-",$5,"-",$6,$7,$8,$9,$10}
         function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
       ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
+      hist_header > "$HIST.hdr" && cat "$HIST" >> "$HIST.hdr" && mv "$HIST.hdr" "$HIST"
       ;;
     8)
       # 1.1.x
-      awk -F'\t' -v OFS='\t' -v H="$HIST_HDR_FIELDS" '
-        /^#/ {print H; next}
-        NF>=8 {print $1,mode($2),$3,$4,"-",$5,"-",$6,$7,"-","-",$8}
+      backup_hist
+      awk -F'\t' -v OFS='\t' '
+        /^#/ {next}
+        NF>=8 {print $1,mode($2),$3,$4,"-","-",$5,"-",$6,$7,"-","-",$8}
         function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
       ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
+      hist_header > "$HIST.hdr" && cat "$HIST" >> "$HIST.hdr" && mv "$HIST.hdr" "$HIST"
+      ;;
+    7)
+      # 1.0.x (7 列: 时间/位置/腾讯/国内/推特/上传/判定)
+      backup_hist
+      awk -F'\t' -v OFS='\t' '
+        /^#/ {next}
+        NF>=7 {print $1,mode($2),$3,$4,"-","-","-","-",$5,$6,"-","-",$7}
+        function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
+      ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
+      hist_header > "$HIST.hdr" && cat "$HIST" >> "$HIST.hdr" && mv "$HIST.hdr" "$HIST"
       ;;
     *)
-      # 1.0.x (7 列: 时间/位置/腾讯/国内/推特/上传/判定)
-      awk -F'\t' -v OFS='\t' -v H="$HIST_HDR_FIELDS" '
-        /^#/ {print H; next}
-        NF>=7 {print $1,mode($2),$3,$4,"-","-","-",$5,$6,"-","-",$7}
-        function mode(v){return (v=="cn"||v=="CN")?"境内":((v=="overseas"||v=="oversea"||v=="Overseas")?"境外":v)}
-      ' "$HIST" > "$HIST.new" 2>/dev/null && mv "$HIST.new" "$HIST"
+      # 认不出的宽度：宁可不动数据，也不要瞎迁移（只在表头缺失时补表头）
+      case "$hdr" in
+        \#*节点去向*) : ;;
+        *)
+          backup_hist
+          { hist_header; awk -F'\t' '!/^#/' "$HIST"; } > "$HIST.new" && mv "$HIST.new" "$HIST"
+          ;;
+      esac
       ;;
   esac
   normalize_modes
@@ -514,12 +561,13 @@ up_speed() {
 
 num() { case "$1" in ''|-|*[!0-9.]*) echo 0 ;; *) echo "$1" ;; esac; }
 
-# verdict <腾讯> <国内> <境外> <推特>
+# verdict <腾讯> <国内> <境外> <推特> [节点去向] [节点回向]
 # 境内模式: 公网参照 = max(国内, 境外)
 # 境外模式: 公网参照 = 境外(回国镜像跨境慢属正常, 不参与判定)
 verdict() {
-  local tx cn os fs pub mid_light
+  local tx cn os fs nf nr pub mid_light nmin
   tx=$(num "$1"); cn=$(num "$2"); os=$(num "$3"); fs=$(num "$4")
+  nf=$(num "${5:--}"); nr=$(num "${6:--}")
   if is_overseas; then
     pub=$os; mid_light=10
   else
@@ -540,6 +588,26 @@ verdict() {
   if awk -v p="$pub" 'BEGIN{exit !(p<2)}'; then
     printf '整体低速(链路异常)'; return
   fi
+
+  # 中转↔落地（节点）：只有配了节点且测得出来才判，避免误报
+  if [ "$nf" != "0" ] || [ "$nr" != "0" ]; then
+    nmin=$(awk -v a="$nf" -v b="$nr" 'BEGIN{
+      if (a<=0) print b; else if (b<=0) print a; else print (a<b?a:b) }')
+    # 单向异常：一个方向很快、另一个方向慢 3 倍以上（路由不对称/入向整形）
+    if awk -v a="$nf" -v b="$nr" 'BEGIN{
+         if (a<=0 || b<=0) exit 1; x=(a>b?a/b:b/a); exit !(x>=3 && (a<b?a:b)<100) }'; then
+      if awk -v a="$nf" -v b="$nr" 'BEGIN{exit !(a<b)}'; then
+        printf '中转去向异常(去向%s/回向%s)', "$nf", "$nr"
+      else
+        printf '中转回向异常(去向%s/回向%s)', "$nf", "$nr"
+      fi
+      return
+    fi
+    if awk -v m="$nmin" 'BEGIN{exit !(m+0<20)}'; then
+      printf '中转链路慢(去%s/回%s)', "$nf", "$nr"; return
+    fi
+  fi
+
   if awk -v p="$pub" -v m="$mid_light" 'BEGIN{exit !(p<m)}'; then
     printf '轻度受限'; return
   fi
@@ -551,8 +619,10 @@ verdict() {
 #       其中「中转 ↔ 落地」承载全部用户流量，优先关注；其次是落地到境外、
 #       中转回国内用户这两段。
 link_summary() {
-  local cn nod os fs yt role exp3 exp3s bottleneck="" bval="" btarget="" seg1note
-  cn=$(num "$1"); nod=$(num "$2"); os=$(num "$3"); fs=$(num "$4"); yt=$(num "$5")
+  local cn nf nr nod os fs yt role exp3 bottleneck="" seg1note
+  cn=$(num "$1"); nf=$(num "$2"); nr=$(num "$3"); os=$(num "$4"); fs=$(num "$5"); yt=$(num "$6")
+  nod=$(awk -v a="$nf" -v b="$nr" 'BEGIN{
+    if (a<=0) print b; else if (b<=0) print a; else print (a<b?a:b) }')
   role=$(my_role)
 
   say ""
@@ -570,7 +640,8 @@ link_summary() {
 
   # 节点值是小数（1.21），不能用 [ -gt ]，否则会被当成“未配置”
   if awk -v n="$nod" 'BEGIN{exit !(n+0>0)}'; then
-    printf '  ② 中转↔落地        %s Mbps（双向较小值）← 全部用户必经，最重要\n' "$nod"
+    printf '  ② 中转↔落地        去向 %s / 回向 %s Mbps（较小值 %s）← 全部用户必经，最重要\n' \
+      "$nf" "$nr" "$nod"
   else
     printf '  ② 中转↔落地        —（未配置节点或对端未开 iperf3）\n'
   fi
@@ -599,7 +670,15 @@ link_summary() {
       say  "     建议: 查中转机带宽包/峰值、国内 ISP 回程；必要时给中转机入向做整形"
       ;;
     2)
-      warn "  → 瓶颈: ② 中转↔落地 ${nod} Mbps（全部用户共同瓶颈）"
+      warn "  → 瓶颈: ② 中转↔落地 去向 ${nf} / 回向 ${nr} Mbps（全部用户共同瓶颈）"
+      # 单向异常时直接说是哪一边慢，避免只看到“链路差”却不知道从哪查
+      if awk -v a="$nf" -v b="$nr" 'BEGIN{if(a<=0||b<=0) exit 1; exit !((a>b?a/b:b/a)>=3)}'; then
+        if awk -v a="$nf" -v b="$nr" 'BEGIN{exit !(a<b)}'; then
+          say  "     判断: 去向偏慢（本机→对端 / 对端入向），查对端入向整形与云防火墙"
+        else
+          say  "     判断: 回向偏慢（对端→本机 / 本机入向），查本机入向整形与回程线路"
+        fi
+      fi
       say  "     建议: 先看两端整形（中转出口 cake、落地到中转的出口限速），"
       say  "           再用菜单 6 → 5 的深入诊断看重传与逐跳，确认是丢包还是限速"
       ;;
@@ -660,7 +739,7 @@ run_once() {
   # v2.1：上传固定开启（用户不再需要单独开关），保留旧参数仅为命令兼容
   local withup=1
   local tx cn os yt fs up v now fsline fsmb fss fs_v fsp fs_single fs_agg
-  local ytseg yt_worst seg fs_worst yt_retry fs_retry yt_ttfb fs_ttfb nod
+  local ytseg yt_worst seg fs_worst yt_retry fs_retry yt_ttfb fs_ttfb nodpair nod_f nod_r
 
   [ "$quiet" = "0" ] && title "一键测速（位置: $MODE）"
 
@@ -682,17 +761,21 @@ run_once() {
   }
 
   # 3/7 节点：中转↔落地 这一跳承载全部用户流量，是链路定位里最重要的一段
-  [ "$quiet" = "0" ] && say "3/7 节点（中转↔落地 链路）..."
+  [ "$quiet" = "0" ] && say "3/7 节点（中转↔落地 链路，分去向/回向）..."
   # 明细走 stderr；静默模式(自动测速)下丢弃，避免 cron 邮件里全是过程行
-  if [ "$quiet" = "0" ]; then nod=$(nodes_probe_all); else nod=$(nodes_probe_all 2>/dev/null); fi
+  if [ "$quiet" = "0" ]; then nodpair=$(nodes_probe_all); else nodpair=$(nodes_probe_all 2>/dev/null); fi
+  nod_f=$(printf '%s' "$nodpair" | awk '{print $1}')
+  nod_r=$(printf '%s' "$nodpair" | awk '{print $2}')
+  [ -z "$nod_f" ] && nod_f="-"
+  [ -z "$nod_r" ] && nod_r="-"
   [ "$quiet" = "0" ] && {
     nodes_load
     if [ "${#NODE_NAMES[@]}" -eq 0 ]; then
       say "   未配置节点，已跳过（菜单 6 → 2 可添加，如广州中转机 IP）"
-    elif [ "$nod" = "-" ]; then
+    elif [ "$nod_f" = "-" ] && [ "$nod_r" = "-" ]; then
       warn "   节点吞吐测不出（对端未部署 iperf3，或端口被防火墙拦住）"
     else
-      ok "节点: ${nod} Mbps（每个节点取 min(本机→对端, 对端→本机)，再平均）"
+      ok "节点: 去向（本机→对端）${nod_f} Mbps | 回向（对端→本机）${nod_r} Mbps"
     fi
   }
 
@@ -774,23 +857,27 @@ run_once() {
   [ -z "$yt" ] && yt="-"
   [ -z "$os" ] && os="-"
   [ -z "$fs_v" ] && fs_v="-"
-  [ -z "$nod" ] && nod="-"
-  v=$(verdict "$tx" "$cn" "$os" "$fs_v")
+  [ -z "$nod_f" ] && nod_f="-"
+  [ -z "$nod_r" ] && nod_r="-"
+  v=$(verdict "$tx" "$cn" "$os" "$fs_v" "$nod_f" "$nod_r")
   now=$(date '+%Y-%m-%d %H:%M:%S')
 
-  # 12 列: 时间 位置 腾讯 国内 节点 Cloudflare YouTube 推特 上传 样本 耗时 判定
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$now" "$MODE" "$tx" "$cn" "$nod" "$os" "$yt" "$fs_v" "$up" "$fsmb" "$fss" "$v" >> "$HIST"
+  # 13 列: 时间 位置 腾讯 国内 节点去向 节点回向 Cloudflare YouTube 推特 上传 样本 耗时 判定
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$now" "$MODE" "$tx" "$cn" "$nod_f" "$nod_r" "$os" "$yt" "$fs_v" "$up" "$fsmb" "$fss" "$v" >> "$HIST"
 
   if [ "$quiet" = "0" ]; then
     printf '\n%s\n' "${B}结论: ${v}${R}"
     case "$v" in
       *限速*) warn "腾讯镜像很快但公网很慢 → 典型“无限流量超额限速”，请到控制台确认流量包/带宽状态" ;;
       *推特*) warn "链路整体正常，但到推特 CDN 很慢 → 视频会缓冲，检查落地机到 Fastly 的线路" ;;
+      *中转去向*) warn "中转→落地方向塌了：本机发不出去（对端入向整形/云防火墙/回程丢包），用户会表现为“能连但很慢”" ;;
+      *中转回向*) warn "落地→中转方向塌了：对端发不回来（本机入向整形/回程线路），用户拉取数据会卡" ;;
+      *中转链路慢*) warn "中转↔落地 双向都慢：这条链路承载全部用户流量，优先查两端整形与套餐峰值" ;;
     esac
     # 配了节点就再给一段“用户→中转→落地→境外”的定位，直接指出最弱的一段
     nodes_load
-    [ "${#NODE_NAMES[@]}" -gt 0 ] && link_summary "$cn" "$nod" "$os" "$fs_v" "$yt"
+    [ "${#NODE_NAMES[@]}" -gt 0 ] && link_summary "$cn" "$nod_f" "$nod_r" "$os" "$fs_v" "$yt"
     ok "已记录到 $HIST"
   fi
 }
@@ -1066,7 +1153,7 @@ node_probe() {
       warn "  吞吐: 测不出（对端未部署 iperf3，或端口 $ipf 被防火墙拦住）"
       say  "        在对端执行部署命令即可（菜单 6 → 4 查看命令）"
     else
-      printf '  吞吐: 本机→对端 %s Mbps | 对端→本机 %s Mbps\n' "$fwd" "$rev"
+      printf '  吞吐: 节点去向 %s Mbps（本机→对端） | 节点回向 %s Mbps（对端→本机）\n' "$fwd" "$rev"
     fi
     node_advice "$avg" "$sd" "$loss" "$fwd" "$rev"
     # 给出结论；同时登记“异常节点”，供上层询问是否做深入诊断
@@ -1176,8 +1263,8 @@ node_deep() {
 # 一键测速用：所有节点快速探测，输出“平均带宽”数值（失败为 -）
 nodes_probe_all() {
   nodes_load
-  [ "${#NODE_NAMES[@]}" -eq 0 ] && { printf '%s' "-"; return 0; }
-  local i r fwd rev v sum=0 cnt=0
+  [ "${#NODE_NAMES[@]}" -eq 0 ] && { printf '%s' "- -"; return 0; }
+  local i r fwd rev v fsum=0 rsum=0 cnt=0
   for i in "${!NODE_NAMES[@]}"; do
     # 明细走 stderr，stdout 只留最终数值，避免被命令替换吞掉
     printf '   · %s (%s) ... ' "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}" >&2
@@ -1189,12 +1276,14 @@ nodes_probe_all() {
       continue
     fi
     v=$(awk -v a="$fwd" -v b="$rev" 'BEGIN{x=(a=="-"||a+0<=0)?b:((b=="-"||b+0<=0)?a:(a<b?a:b)); printf "%.2f", x}')
-    printf '%s Mbps（本机→对端 %s / 对端→本机 %s）\n' "$v" "$fwd" "$rev" >&2
-    sum=$(awk -v s="$sum" -v v="$v" 'BEGIN{printf "%.2f", s+v}')
+    printf '%s Mbps（节点去向 %s / 节点回向 %s）\n' "$v" "$fwd" "$rev" >&2
+    # 两个方向分别累加（缺值的按 0 计且不减少分母，保持可比）
+    fsum=$(awk -v s="$fsum" -v v="$fwd" 'BEGIN{printf "%.2f", s+((v=="-"||v+0<=0)?0:v)}')
+    rsum=$(awk -v s="$rsum" -v v="$rev" 'BEGIN{printf "%.2f", s+((v=="-"||v+0<=0)?0:v)}')
     cnt=$((cnt + 1))
   done
-  if [ "$cnt" -eq 0 ]; then printf '%s' "-"; else
-    awk -v s="$sum" -v c="$cnt" 'BEGIN{printf "%.2f", s/c}'
+  if [ "$cnt" -eq 0 ]; then printf '%s' "- -"; else
+    awk -v f="$fsum" -v r="$rsum" -v c="$cnt" 'BEGIN{printf "%.2f %.2f", f/c, r/c}'
   fi
 }
 
@@ -1325,26 +1414,28 @@ show_history() {
     BEGIN{
       printf "%s", b
       # 「位置」列不再显示：同一台机器固定不变，占地方且无信息量（存储仍保留，兼容旧版本）
-      printf "%s\n", pr("时间",20) pr("腾讯",9) pr("国内",9) pr("节点",9) \
+      printf "%s\n", pr("时间",20) pr("腾讯",9) pr("国内",9) pr("节点去向",9) pr("节点回向",9) \
                      pr("Cloudflare",11) pr("推特",8) pr("YouTube",9) \
                      pr("上传",8) pr("样本",7) pr("耗时",7) "判定"
       printf "%s", r
     }
     {
-      for(i=1;i<=12;i++) if($i=="") $i="-"
-      # 存储顺序: 1时间 2位置(不显示) 3腾讯 4国内 5节点 6Cloudflare 7YouTube 8推特 9上传 10样本 11耗时 12判定
-      # 显示顺序: 腾讯 国内 节点 Cloudflare 推特 YouTube（故 7/8 需互换，勿改错）
-      printf "%s\n", pr($1,20) pr($3,9) pr($4,9) pr($5,9) \
-                     pr($6,11) pr($8,8) pr($7,9) \
-                     pr($9,8) pr($10,7) pr($11,7) $12
+      for(i=1;i<=13;i++) if($i=="") $i="-"
+      # 存储顺序: 1时间 2位置(不显示) 3腾讯 4国内 5节点去向 6节点回向 7Cloudflare 8YouTube 9推特 10上传 11样本 12耗时 13判定
+      # 显示顺序: 腾讯 国内 节点去向 节点回向 Cloudflare 推特 YouTube（故 8/9 需互换，勿改错）
+      printf "%s\n", pr($1,20) pr($3,9) pr($4,9) pr($5,9) pr($6,9) \
+                     pr($7,11) pr($9,8) pr($8,9) \
+                     pr($10,8) pr($11,7) pr($12,7) $13
     }'
   say ""
   grep -v '^#' "$HIST" | tail -n "$n" | awk -F'\t' '
     function isnum(x){return x ~ /^[0-9.]+$/}
-    {if(isnum($3)){t++;ts+=$3} if(isnum($4)){c++;cs+=$4} if(isnum($5)){n++;ns+=$5}
-     if(isnum($6)){o++;os+=$6} if(isnum($7)){y++;ys+=$7} if(isnum($8)){f++;fs+=$8}}
-    END{printf "均值: 腾讯 %s | 国内 %s | 节点 %s | Cloudflare %s | 推特 %s | YouTube %s Mbps\n",
-      (t?sprintf("%.2f",ts/t):"-"), (c?sprintf("%.2f",cs/c):"-"), (n?sprintf("%.2f",ns/n):"-"),
+    {if(isnum($3)){t++;ts+=$3} if(isnum($4)){c++;cs+=$4}
+     if(isnum($5)){n1++;ns1+=$5} if(isnum($6)){n2++;ns2+=$6}
+     if(isnum($7)){o++;os+=$7} if(isnum($8)){y++;ys+=$8} if(isnum($9)){f++;fs+=$9}}
+    END{printf "均值: 腾讯 %s | 国内 %s | 节点去向 %s | 节点回向 %s | Cloudflare %s | 推特 %s | YouTube %s Mbps\n",
+      (t?sprintf("%.2f",ts/t):"-"), (c?sprintf("%.2f",cs/c):"-"),
+      (n1?sprintf("%.2f",ns1/n1):"-"), (n2?sprintf("%.2f",ns2/n2):"-"),
       (o?sprintf("%.2f",os/o):"-"), (f?sprintf("%.2f",fs/f):"-"), (y?sprintf("%.2f",ys/y):"-")}'
 }
 
@@ -1462,7 +1553,7 @@ diag() {
   [ -n "$fs_single" ] && printf '  %-14s %s Mbps（样本 %s MB / %s 秒）\n' "推特单流:" "$fs_single" "$fsmb" "$fss"
   [ -n "$fs_agg" ] && printf '  %-14s %s Mbps（4 路合计）\n' "推特并发:" "$fs_agg"
   printf '  %-14s %s Mbps\n' "上传:"     "$up"
-  v=$(verdict "${tx:--}" "${cn:--}" "${os:--}" "${fs:--}")
+  v=$(verdict "${tx:--}" "${cn:--}" "${os:--}" "${fs:--}" "-" "-")
   say ""
   case "$v" in
     *限速*) err "判定: $v"; say "  → 请到腾讯云控制台查看该实例的“流量包/带宽”，确认是否超额/被限速。";;
@@ -1477,8 +1568,9 @@ diag() {
     say "参考阈值(境内): 内网 ≥100Mbps 正常；公网 <2Mbps 视为被限速。"
   fi
   say "推特参考: 单流 <3Mbps 时 1080p 会缓冲（手机看 720p 约需 2~3Mbps）；并发值才是看视频的实际能力。"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$MODE" \
-    "${tx:--}" "${cn:--}" "-" "${os:--}" "${yt:--}" "${fs:--}" "$up" "${fsmb:--}" "${fss:--}" "$v" >> "$HIST"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$(date '+%Y-%m-%d %H:%M:%S')" "$MODE" \
+    "${tx:--}" "${cn:--}" "-" "-" "${os:--}" "${yt:--}" "${fs:--}" "$up" "${fsmb:--}" "${fss:--}" "$v" >> "$HIST"
 }
 
 # ---------------- 菜单动作 ----------------
@@ -1772,9 +1864,10 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
     - 延迟探测只需对端端口可连；吞吐测量需在对端准备 iperf3 服务端：
       A. 对端已装 tclsnsm: sudo tclsnsm agent --peer <本机IP> --port 5201
       B. 对端没装: curl -fsSL $NODE_AGENT_URL | bash -s -- --peer <本机IP>
-  节点测试结果不写入历史；一键测速会把“节点”列写入历史，
+  节点测试结果不写入历史；一键测速会把「节点去向 / 节点回向」两列写入历史，
   并按「用户→中转→落地→境外」给出三段定位，直接指出瓶颈在哪一段。
-  “节点”列取值 = 每个节点 min(本机→对端, 对端→本机)，再对多节点取平均。
+  节点去向 = 本机→对端（本机发流）；节点回向 = 对端→本机（本机收流）。
+  两个方向分别记录，便于发现“一边 160M、另一边 2M”的单向塌陷。
   本机角色(landing/relay)默认按位置推断，可在 /etc/tclsnsm/config 的 ROLE 覆盖。
 
 位置模式:
