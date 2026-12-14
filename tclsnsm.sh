@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.3.1"
+VERSION="2.3.2"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -1324,16 +1324,17 @@ show_history() {
     function pr(s,w,  k){ if(s=="") s="-"; k=w-dw(s); if(k<0) k=0; return s sprintf("%" k "s","") }
     BEGIN{
       printf "%s", b
-      printf "%s\n", pr("时间",20) pr("位置",8) pr("腾讯",9) pr("国内",9) pr("节点",9) \
+      # 「位置」列不再显示：同一台机器固定不变，占地方且无信息量（存储仍保留，兼容旧版本）
+      printf "%s\n", pr("时间",20) pr("腾讯",9) pr("国内",9) pr("节点",9) \
                      pr("Cloudflare",11) pr("推特",8) pr("YouTube",9) \
                      pr("上传",8) pr("样本",7) pr("耗时",7) "判定"
       printf "%s", r
     }
     {
       for(i=1;i<=12;i++) if($i=="") $i="-"
-      # 存储顺序: 3腾讯 4国内 5节点 6Cloudflare 7YouTube 8推特 9上传 10样本 11耗时 12判定
+      # 存储顺序: 1时间 2位置(不显示) 3腾讯 4国内 5节点 6Cloudflare 7YouTube 8推特 9上传 10样本 11耗时 12判定
       # 显示顺序: 腾讯 国内 节点 Cloudflare 推特 YouTube（故 7/8 需互换，勿改错）
-      printf "%s\n", pr($1,20) pr($2,8) pr($3,9) pr($4,9) pr($5,9) \
+      printf "%s\n", pr($1,20) pr($3,9) pr($4,9) pr($5,9) \
                      pr($6,11) pr($8,8) pr($7,9) \
                      pr($9,8) pr($10,7) pr($11,7) $12
     }'
