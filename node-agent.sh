@@ -9,6 +9,8 @@
 #   4. 支持一键卸载
 #
 # 用法:
+#   sudo tclsnsm agent --peer 43.161.228.180 --port 5201     # 对端已装 tclsnsm
+#   sudo tclsnsm agent --uninstall
 #   curl -fsSL <本脚本URL> | bash -s -- --peer 43.161.228.180 --port 5201
 #   curl -fsSL <本脚本URL> | bash -s -- --uninstall
 #
@@ -38,6 +40,11 @@ usage() {
 node-agent.sh — 为 tclsnsm 节点测试 开启测速环境（iperf3 服务端）
 
 用法:
+  # 对端已装 tclsnsm（推荐）
+  sudo tclsnsm agent --peer 43.161.228.180 --port 5201
+  sudo tclsnsm agent --uninstall
+
+  # 对端没装 tclsnsm：一次性执行，不安装任何东西
   curl -fsSL <脚本URL> | bash -s -- --peer 43.161.228.180 --port 5201
   curl -fsSL <脚本URL> | bash -s -- --uninstall
 
