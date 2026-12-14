@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.2.3"
+VERSION="2.3.0"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -211,8 +211,23 @@ load_conf() {
   INTERVAL="${INTERVAL:-60}"
   ENABLE_UPLOAD=1          # v2.1 起上传固定开启，不再提供开关（保留键仅为兼容旧配置）
   ENABLE_SHORTCUT="${ENABLE_SHORTCUT:-1}"   # 老配置无此项时默认开启
+  # ROLE：本机在“用户→中转→落地→境外”里的位置
+  #   landing = 境外落地/出口机（香港节点180）
+  #   relay   = 境内前置中转机（广州中转247）
+  #   留空则由位置推断：境外→landing，境内→relay；可在 config 里覆盖
+  case "${ROLE:-}" in landing|relay) : ;; *) ROLE="" ;; esac
   ensure_shortcut
 }
+
+# 本机角色（landing/relay）
+my_role() {
+  case "${ROLE:-}" in
+    landing|relay) printf '%s' "$ROLE" ;;
+    *) if is_overseas; then printf 'landing'; else printf 'relay'; fi ;;
+  esac
+}
+
+role_name() { [ "$(my_role)" = "landing" ] && printf '落地/出口机' || printf '前置中转机'; }
 
 # 维护快捷命令 tcl -> tclsnsm 的符号链接（幂等，非 root 或无主程序时静默跳过）
 ensure_shortcut() {
@@ -259,6 +274,8 @@ MODE=$MODE
 INTERVAL=$INTERVAL
 ENABLE_UPLOAD=$ENABLE_UPLOAD
 ENABLE_SHORTCUT=$ENABLE_SHORTCUT
+# ROLE: landing(境外落地/出口机) 或 relay(境内前置中转机)，留空=按位置推断
+ROLE=$ROLE
 EOF
 }
 
@@ -524,6 +541,73 @@ verdict() {
   printf '正常'
 }
 
+# 链路定位：把一次测速拆成“用户→中转→落地→境外”三段，指出最弱的一段。
+# 目的：国内用户的实际路径 = 用户 → 广州中转 → 香港节点 → 推特/其他，
+#       其中「中转 ↔ 落地」承载全部用户流量，优先关注；其次是落地到境外、
+#       中转回国内用户这两段。
+link_summary() {
+  local cn nod os fs yt role exp3 exp3s bottleneck="" bval="" btarget="" seg1note
+  cn=$(num "$1"); nod=$(num "$2"); os=$(num "$3"); fs=$(num "$4"); yt=$(num "$5")
+  role=$(my_role)
+
+  say ""
+  say "${B}链路定位（用户 → 中转 → 落地 → 境外）${R}"
+  # ③ 境外：推特/YouTube 看体验，Cloudflare 看容量；三者取最大避免参照目标抖动误判
+  exp3=$(awk -v a="$os" -v b="$fs" -v c="$yt" 'BEGIN{m=0; if(a>m)m=a; if(b>m)m=b; if(c>m)m=c; print m}')
+
+  if [ "$role" = "relay" ]; then
+    printf '  ① 用户→本机(中转)   国内镜像 %s Mbps  ← 国内入口/用户回程\n' "${cn:-—}"
+    seg1note=""
+  else
+    printf '  ① 用户→中转        国内镜像 %s Mbps（本机跨境回国，仅参考）\n' "${cn:-—}"
+    seg1note="skip"
+  fi
+
+  # 节点值是小数（1.21），不能用 [ -gt ]，否则会被当成“未配置”
+  if awk -v n="$nod" 'BEGIN{exit !(n+0>0)}'; then
+    printf '  ② 中转↔落地        %s Mbps（双向较小值）← 全部用户必经，最重要\n' "$nod"
+  else
+    printf '  ② 中转↔落地        —（未配置节点或对端未开 iperf3）\n'
+  fi
+
+  if [ "$role" = "relay" ]; then
+    printf '  ③ 落地→境外        Cloudflare %s / YouTube %s / 推特 %s Mbps（本机测的是广州直连出口，仅供参考）\n' \
+      "${os:-—}" "${yt:-—}" "${fs:-—}"
+  else
+    printf '  ③ 落地→境外        Cloudflare %s / YouTube %s / 推特 %s Mbps\n' \
+      "${os:-—}" "${yt:-—}" "${fs:-—}"
+  fi
+
+  # 归一化打分：值/目标，最小者即瓶颈段（目标：中转链路 100、国内入口 100、境外体验 25）
+  bottleneck=$(awk -v s1="$cn" -v s2="$nod" -v s3="$exp3" -v role="$role" -v note="$seg1note" 'BEGIN{
+    best = 1e9; who = "";
+    if (note != "skip" && s1 > 0) { r = s1 / 100; if (r < best) { best = r; who = "1" } }
+    if (s2 > 0) { r = s2 / 100; if (r < best) { best = r; who = "2" } }
+    if (role == "landing" && s3 > 0) { r = s3 / 25; if (r < best) { best = r; who = "3" } }
+    if (best > 1) who = "";      # 三段都达标就不点名瓶颈
+    print who
+  }')
+
+  case "$bottleneck" in
+    1)
+      warn "  → 瓶颈: ① 国内入口（用户→中转）${cn} Mbps"
+      say  "     建议: 查中转机带宽包/峰值、国内 ISP 回程；必要时给中转机入向做整形"
+      ;;
+    2)
+      warn "  → 瓶颈: ② 中转↔落地 ${nod} Mbps（全部用户共同瓶颈）"
+      say  "     建议: 先看两端整形（中转出口 cake、落地到中转的出口限速），"
+      say  "           再用菜单 6 → 5 的深入诊断看重传与逐跳，确认是丢包还是限速"
+      ;;
+    3)
+      warn "  → 瓶颈: ③ 落地→境外 ${exp3} Mbps"
+      say  "     建议: 换落地线路/出口机房，或对推特/YouTube 方向单独做分流"
+      ;;
+    *)
+      ok "  → 三段均达标（中转↔落地 ≥100、国内入口 ≥100、境外体验 ≥25 Mbps）"
+      ;;
+  esac
+}
+
 # exp_item <名称> <url1> <url2> <url3> <url4>
 exp_item() {
   local name=$1 seg ttfb sus worst q
@@ -592,8 +676,8 @@ run_once() {
     fi
   }
 
-  # 3/7 节点：本机到自定义节点（如广州中转机）的链路带宽
-  [ "$quiet" = "0" ] && say "3/7 节点（本机 ⇄ 中转/落地）..."
+  # 3/7 节点：中转↔落地 这一跳承载全部用户流量，是链路定位里最重要的一段
+  [ "$quiet" = "0" ] && say "3/7 节点（中转↔落地 链路）..."
   # 明细走 stderr；静默模式(自动测速)下丢弃，避免 cron 邮件里全是过程行
   if [ "$quiet" = "0" ]; then nod=$(nodes_probe_all); else nod=$(nodes_probe_all 2>/dev/null); fi
   [ "$quiet" = "0" ] && {
@@ -699,6 +783,9 @@ run_once() {
       *限速*) warn "腾讯镜像很快但公网很慢 → 典型“无限流量超额限速”，请到控制台确认流量包/带宽状态" ;;
       *推特*) warn "链路整体正常，但到推特 CDN 很慢 → 视频会缓冲，检查落地机到 Fastly 的线路" ;;
     esac
+    # 配了节点就再给一段“用户→中转→落地→境外”的定位，直接指出最弱的一段
+    nodes_load
+    [ "${#NODE_NAMES[@]}" -gt 0 ] && link_summary "$cn" "$nod" "$os" "$fs_v" "$yt"
     ok "已记录到 $HIST"
   fi
 }
@@ -921,9 +1008,12 @@ route_trace() {
 
 node_advice() {
   local avg=$1 sd=$2 loss=$3 fwd=$4 rev=$5
-  awk -v a="$loss" 'BEGIN{exit !(a+0>1)}' && warn "  建议: 丢包 ${loss}% 偏高 → 跨境线路质量差，优先换线路/联系运营商"
-  awk -v a="$sd" 'BEGIN{exit !(a+0>10)}' && warn "  建议: 抖动 ±${sd}ms 偏大 → 视频易降码率，可对出口做 SQM 整形"
-  awk -v a="$avg" 'BEGIN{exit !(a+0>80)}' && warn "  建议: 平均延迟 ${avg}ms 偏高 → 路径绕远，查回程路由或改用内网直连"
+  # 中转↔落地 是全部用户流量的必经段（用户→中转→落地→境外），阈值比普通节点更严：
+  # 丢包 0%、抖动 ≤5ms、双向 ≥100 Mbps
+  say "  基准: 该链路承载全部用户流量，建议 丢包 0% / 抖动 ≤5ms / 双向 ≥100 Mbps"
+  awk -v a="$loss" 'BEGIN{exit !(a+0>0.1)}' && warn "  建议: 丢包 ${loss}% → 任何丢包都会放大成卡顿，查两端 qdisc 与运营商国际段"
+  awk -v a="$sd" 'BEGIN{exit !(a+0>5)}' && warn "  建议: 抖动 ±${sd}ms >5ms → 视频易降码率，可对两端出口/入向做 cake 整形"
+  awk -v a="$avg" 'BEGIN{exit !(a+0>80)}' && warn "  建议: 平均延迟 ${avg}ms 偏高 → 路径绕远，查回程路由或改用直连线路"
   if [ "$fwd" != "-" ] && [ "$rev" != "-" ]; then
     # 分清“哪个方向慢”，否则只说“不对称”用户没法定位
     if awk -v f="$fwd" -v r="$rev" 'BEGIN{exit !(f+0>0 && r+0>0 && r>3*f)}'; then
@@ -933,8 +1023,8 @@ node_advice() {
       warn "  建议: 对端→本机仅 ${rev} Mbps，本机→对端 ${fwd} Mbps"
       warn "        → 慢的是【对端上传/本机入向】：查对端出口、本机入向整形或回程线路"
     fi
-    awk -v f="$fwd" -v r="$rev" 'BEGIN{m=(f<r?f:r); exit !(m+0<50)}' && \
-      warn "  建议: 双向较小值仅 ${fwd}/${rev} Mbps → 带宽不足，检查套餐峰值或中间限速"
+    awk -v f="$fwd" -v r="$rev" 'BEGIN{m=(f<r?f:r); exit !(m+0<100)}' && \
+      warn "  建议: 双向较小值 ${fwd}/${rev} Mbps <100 → 会限制所有用户的并发，先查套餐峰值与中间限速"
   fi
 }
 
@@ -976,10 +1066,10 @@ node_probe() {
     node_advice "$avg" "$sd" "$loss" "$fwd" "$rev"
     # 给出结论；同时登记“异常节点”，供上层询问是否做深入诊断
     # 注意 awk 的 exit 语义：exit 0 = 通过，所以条件写成「达标」而不是「不达标」
-    if awk -v l="$loss" -v s="$sd" -v a="$avg" 'BEGIN{exit !(l+0<=0.5 && s+0<=5 && a+0<=50)}' \
+    if awk -v l="$loss" -v s="$sd" -v a="$avg" 'BEGIN{exit !(l+0<=0.1 && s+0<=5 && a+0<=80)}' \
        && { [ "$fwd" = "-" ] || [ "$rev" = "-" ] \
-            || awk -v f="$fwd" -v r="$rev" 'BEGIN{m=(f<r?f:r); exit !(m+0>=50)}'; }; then
-      ok "  结论: 链路稳定"
+            || awk -v f="$fwd" -v r="$rev" 'BEGIN{m=(f<r?f:r); exit !(m+0>=100)}'; }; then
+      ok "  结论: 链路稳定（满足 丢包≤0.1% / 抖动≤5ms / 双向≥100M）"
     else
       warn "  结论: 存在异常，见上面的建议"
       ANOM_IDX+=("$idx")
@@ -1170,7 +1260,7 @@ node_menu() {
     nodes_load
     # 菜单只在“处理完一个选项后”重绘：空回车只重新提示，避免刷屏
     if [ "$show" = "1" ]; then
-      printf '\n%s\n' "${B}节点测试（本机 ⇄ 中转/落地 链路质量）${R}"
+      printf '\n%s\n' "${B}节点测试（中转↔落地 链路，全部用户必经）${R}"
       say "  1) 查看节点列表（$((${#NODE_NAMES[@]})) 个）"
       say "  2) 添加节点（自动给出对端部署命令）"
       say "  3) 删除节点"
@@ -1437,6 +1527,15 @@ status() {
   load_conf
   title "当前状态"
   printf '  %-16s %s\n' "服务器位置:" "$MODE"
+  printf '  %-16s %s（%s）\n' "本机角色:" "$(role_name)" "$(my_role)"
+  nodes_load
+  if [ "${#NODE_NAMES[@]}" -gt 0 ]; then
+    local i p=""
+    for i in "${!NODE_NAMES[@]}"; do p="$p ${NODE_NAMES[$i]}(${NODE_IPS[$i]})"; done
+    printf '  %-16s %s\n' "链路节点:" "${p# }"
+  else
+    printf '  %-16s %s\n' "链路节点:" "未配置（菜单 6 → 2 添加）"
+  fi
   printf '  %-16s %s 分钟\n' "测速间隔:" "$INTERVAL"
   printf '  %-16s %s\n' "上传测试:" "始终开启"
   printf '  %-16s %s\n' "快捷命令:" "$(shortcut_state)$([ -L "$TCL_BIN" ] && echo "（tcl 可用）" || echo "（tcl 未创建）")"
@@ -1658,17 +1757,17 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
   · 菜单 1 与自动测速的结果都会写入历史记录（同一份文件）
 
 自定义节点（菜单 6）:
-  可以在任意一台机器上添加对端服务器（如广州中转机），测量本机到它的
-  延迟分布与双向吞吐，判断这条中转链路是否稳定。延迟探测只需对端端口可连；
-  吞吐测量需在对端准备 iperf3 服务端，二选一：
-    A. 对端已装 tclsnsm: sudo tclsnsm agent --peer <本机IP> --port 5201
-    B. 对端没装: 直接跑一次性脚本（不安装）
-       curl -fsSL $NODE_AGENT_URL | bash -s -- --peer <本机IP>
-  节点测试结果不写入历史；一键测速会把“节点”列一并写入历史。
+  典型拓扑: 国内用户 → 广州中转(relay) → 香港节点(landing) → 推特/其他，
+  其中「中转 ↔ 落地」承载全部用户流量，是最重要的一段。
+  可以在任意一台机器上添加对端服务器，测量本机到它的延迟与双向吞吐：
+    - 中转↔落地：双向 ≥100 Mbps、抖动 ≤5ms、丢包 0% 为达标
+    - 延迟探测只需对端端口可连；吞吐测量需在对端准备 iperf3 服务端：
+      A. 对端已装 tclsnsm: sudo tclsnsm agent --peer <本机IP> --port 5201
+      B. 对端没装: curl -fsSL $NODE_AGENT_URL | bash -s -- --peer <本机IP>
+  节点测试结果不写入历史；一键测速会把“节点”列写入历史，
+  并按「用户→中转→落地→境外」给出三段定位，直接指出瓶颈在哪一段。
   “节点”列取值 = 每个节点 min(本机→对端, 对端→本机)，再对多节点取平均。
-  菜单 6 → 5 测出异常时可选“继续深入诊断”：双向 3 轮看是否间歇坍缩、
-  TCP 重传判断丢包还是限速、打印去程逐跳，并给出回程探测命令。
-  回程只能在对端看：已装 tclsnsm 直接 sudo tclsnsm trace <本机IP>。
+  本机角色(landing/relay)默认按位置推断，可在 /etc/tclsnsm/config 的 ROLE 覆盖。
 
 位置模式:
   境内  公网参照 = max(国内镜像, Cloudflare)；轻度受限阈值 20Mbps
