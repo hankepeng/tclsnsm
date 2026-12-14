@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.1.4"
+VERSION="2.1.5"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -567,7 +567,16 @@ run_once() {
 
   [ "$quiet" = "0" ] && say "2/6 国内公共镜像..."
   cn=$(dl_retry "$T_CN" 25)
-  [ "$quiet" = "0" ] && { [ -n "$cn" ] && ok "国内镜像: ${cn} Mbps" || warn "国内镜像: 失败"; }
+  [ "$quiet" = "0" ] && {
+    if [ -n "$cn" ]; then
+      ok "国内镜像: ${cn} Mbps"
+      # 境外机访问国内镜像是“跨境回国”，天然很慢，与用户访问推特/油管无关，
+      # 因此境外模式下它不参与判定，这里直接标注，避免误读为“链路坏了”
+      is_overseas && say "   （境外机跨境回国，仅作参考，不参与判定）"
+    else
+      warn "国内镜像: 失败"
+    fi
+  }
 
   [ "$quiet" = "0" ] && say "3/6 Cloudflare..."
   os=$(dl_retry "$T_OS" 20)
