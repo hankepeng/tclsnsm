@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="1.5.2"
+VERSION="2.0.0"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -49,6 +49,11 @@ T_YT="${T_YT:-https://dl.google.com/dl/android/studio/ide-zips/2023.3.1.18/andro
 T_YT2="${T_YT2:-https://dl.google.com/go/go1.21.5.linux-amd64.tar.gz}"
 T_FASTLY="${T_FASTLY:-https://fastly.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js}"
 T_FASTLY2="${T_FASTLY2:-https://fastly.jsdelivr.net/gh/mrdoob/three.js@r160/build/three.module.js}"
+# 分段模拟用的 4 个 YouTube(Google CDN) 目标与 4 个推特(Fastly) 目标
+T_GT1="${T_GT1:-https://dl.google.com/dl/android/studio/ide-zips/2023.3.1.18/android-studio-2023.3.1.18-linux.tar.gz}"
+T_GT2="${T_GT2:-https://dl.google.com/go/go1.21.5.linux-amd64.tar.gz}"
+T_GT3="${T_GT3:-https://dl.google.com/dl/android/studio/ide-zips/2023.3.1.18/android-studio-2023.3.1.18-linux.tar.gz|100000000-160000000}"
+T_GT4="${T_GT4:-https://dl.google.com/go/go1.21.5.linux-amd64.tar.gz|30000000-66000000}"
 # 并发测速用的 4 个互不相同的目标（同 URL 并发会被 Fastly 合并回源，导致假性极低）
 T_FL1="${T_FL1:-https://fastly.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.js}"
 T_FL2="${T_FL2:-https://fastly.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.js}"
@@ -353,6 +358,86 @@ fastly_parallel() {
   printf '%s' "$line"
 }
 
+# ---------------- 体验型测速（v2.0）----------------
+# 播放器的真实行为是：多连接 + 分段拉流 + 边下边播。
+# 因此“单次峰值”没有意义，要看：可持续速率(sustained)、最低窗口(worst)、起播时间(TTFB)。
+# 低点决定会不会卡，均值决定能看多清晰。
+
+# seg_probe <url1> <url2> <url3> <url4>
+# 模拟 4 连接并发分段拉流，连续 5 个 2 秒窗口（第 1 个仅用于预热，不计入统计）
+# URL 可写成 "地址|起始-结束" 形式，此时按 Range 拉取，保证每个窗口都有足够数据
+# 输出: "sustained worst bytes total_secs"（sustained=中位数, worst=最低窗口）
+seg_probe() {
+  local i w out u rg
+  local -a urls=("$1" "$2" "$3" "$4") win=()
+  local tot_b=0 tmp
+  tmp=$(mktemp -d 2>/dev/null) || return 1
+  for w in 1 2 3 4 5; do
+    for i in 1 2 3 4; do
+      u="${urls[$((i-1))]}"; rg=""
+      case "$u" in *"|"*) rg="${u#*|}"; u="${u%%|*}" ;; esac
+      if [ -n "$rg" ]; then
+        ( curl -A "$UA" -o /dev/null -s -L --max-redirs 3 --connect-timeout 4 --max-time 2 \
+            -r "$rg" -w '%{speed_download} %{size_download}\n' "$u" > "$tmp/w${w}_$i" 2>/dev/null ) &
+      else
+        ( curl -A "$UA" -o /dev/null -s -L --max-redirs 3 --connect-timeout 4 --max-time 2 \
+            -w '%{speed_download} %{size_download}\n' "$u" > "$tmp/w${w}_$i" 2>/dev/null ) &
+      fi
+    done
+    wait
+    out=$(cat "$tmp"/w${w}_* 2>/dev/null | awk '
+      { if ($2+0 >= 50000) { s += $1; b += $2 } }
+      END { if (s+0 <= 0) exit 1; printf "%.2f %d", s*8/1000000, b }')
+    [ -z "$out" ] && continue
+    # 第 1 窗口是冷启动（TLS 握手 + 慢启动），跳过以免把预热误差当成"卡顿"
+    if [ "$w" -gt 1 ]; then
+      win+=("${out%% *}")
+      tot_b=$((tot_b + ${out##* }))
+    fi
+  done
+  rm -rf "$tmp"
+  [ "${#win[@]}" -eq 0 ] && return 1
+  printf '%s\n' "${win[@]}" | sort -n | awk -v b="$tot_b" -v n="${#win[@]}" '
+    { a[NR] = $1 }
+    END {
+      m = (NR % 2) ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2
+      printf "%.2f %.2f %d %.0f", m, a[1], b, n*2
+    }'
+}
+
+# ttfb_probe <url>  输出 "TTFB秒 首MB秒"（首MB = TTFB + 1MB/实测速率）
+# 注意：curl 被 --max-time 截断时仍会输出 -w 数据（退出码非 0），不能当失败处理
+ttfb_probe() {
+  local r u rg
+  u="$1"; rg=""
+  case "$u" in *"|"*) rg="${u#*|}"; u="${u%%|*}" ;; esac
+  if [ -n "$rg" ]; then
+    r=$(curl -A "$UA" -o /dev/null -s -L --max-redirs 3 --connect-timeout 6 --max-time 8 \
+        -r "$rg" -w '%{time_starttransfer} %{speed_download}' "$u" 2>/dev/null)
+  else
+    r=$(curl -A "$UA" -o /dev/null -s -L --max-redirs 3 --connect-timeout 6 --max-time 8 \
+        -w '%{time_starttransfer} %{speed_download}' "$u" 2>/dev/null)
+  fi
+  printf '%s\n' "$r" | awk 'NF>=2 {
+    if ($2+0 <= 0) exit 1
+    printf "%.2f %.2f", $1, $1 + 1048576/$2
+  }'
+}
+
+# quality <sustained> <worst>  按视频码率换算可看清晰度（YouTube/Twitter 经验值）
+quality() {
+  awk -v s="$1" -v w="$2" 'BEGIN{
+    if (s+0 <= 0)      { print "无数据"; exit }
+    if (w+0 >= 20)     { print "4K 流畅"; exit }
+    if (w+0 >= 7)      { print "1080p 流畅"; exit }
+    if (s+0 >= 20)     { print "4K 但会缓冲"; exit }
+    if (s+0 >= 7)      { print "1080p 但会缓冲"; exit }
+    if (s+0 >= 3.5)    { print "最高 720p"; exit }
+    if (s+0 >= 1.8)    { print "最高 480p"; exit }
+    print "会频繁转圈";
+  }'
+}
+
 up_speed() {
   local f="$WORK/up.bin" bps
   if [ ! -f "$f" ]; then
@@ -395,11 +480,50 @@ verdict() {
   printf '正常'
 }
 
+# exp_item <名称> <url1> <url2> <url3> <url4>
+exp_item() {
+  local name=$1 seg ttfb sus worst q
+  shift
+  local -a u=("$@")
+  say ""
+  say "${B}$name${R}"
+  if ! seg=$(seg_probe "${u[0]}" "${u[1]}" "${u[2]}" "${u[3]}"); then
+    warn "  分段测速失败（目标不可达或被墙）"
+    return 1
+  fi
+  sus=$(printf '%s' "$seg" | awk '{print $1}')
+  worst=$(printf '%s' "$seg" | awk '{print $2}')
+  q=$(quality "$sus" "$worst")
+  printf '  可持续速率 : %s Mbps\n' "$sus"
+  printf '  最低窗口   : %s Mbps  ← 决定会不会卡\n' "$worst"
+  if ttfb=$(ttfb_probe "${u[0]}"); then
+    printf '  起播耗时   : %s 秒（首字节 %s 秒）\n' \
+      "$(printf '%s' "$ttfb" | awk '{print $2}')" "$(printf '%s' "$ttfb" | awk '{print $1}')"
+  else
+    printf '  起播耗时   : 测不出\n'
+  fi
+  printf '  可看清晰度 : %s\n' "$q"
+}
+
+exp_report() {
+  need_curl || return 1
+  load_conf
+  title "体验实测（模拟真实播放：多连接 + 分段 + 起播）"
+  say "原理：4 连接并发、每 2 秒一个窗口，共 5 个窗口（第 1 个用于预热不计入）。"
+  say "      最低窗口决定会不会卡；可持续速率决定能看多清晰。"
+  exp_item "推特 / X（Fastly CDN）" "$T_FL1" "$T_FL2" "$T_FL3" "$T_FL4"
+  exp_item "YouTube（Google CDN）" "$T_GT1" "$T_GT2" "$T_GT3" "$T_GT4"
+  say ""
+  say "码率参考：1080p≈7Mbps  720p≈3.5Mbps  480p≈1.8Mbps（已含余量）"
+  say "提示：用户实际速率 ≈ min(落地→CDN, 中转↔落地)，另一段用 linkprobe 观测。"
+}
+
 # ---------------- 一次完整测速 ----------------
 run_once() {
   load_conf
   local quiet=${1:-0} withup=${2:-$ENABLE_UPLOAD}
   local tx cn os yt fs up v now fsline fsmb fss fs_v fsp fs_single fs_agg
+  local ytseg yt_worst seg fs_worst
 
   [ "$quiet" = "0" ] && title "开始测速（位置: $MODE）"
 
@@ -415,16 +539,29 @@ run_once() {
   os=$(dl_retry "$T_OS" 20)
   [ "$quiet" = "0" ] && { [ -n "$os" ] && ok "Cloudflare: ${os} Mbps" || warn "Cloudflare: 失败"; }
 
-  [ "$quiet" = "0" ] && say "4/6 YouTube（Google 视频 CDN）..."
-  yt=$(dl_retry "$T_YT" 20)
-  [ -z "$yt" ] && yt=$(dl_retry "$T_YT2" 20)
-  [ "$quiet" = "0" ] && { [ -n "$yt" ] && ok "YouTube: ${yt} Mbps" || warn "YouTube: 失败（Google 线路不可达）"; }
+  [ "$quiet" = "0" ] && say "4/6 YouTube（Google CDN，分段模拟）..."
+  # v2.0：不再取单次峰值，改测“可持续速率 + 最低窗口”，更贴近播放器实际表现
+  if ytseg=$(seg_probe "$T_GT1" "$T_GT2" "$T_GT3" "$T_GT4"); then
+    yt=$(printf '%s' "$ytseg" | awk '{print $1}')
+    yt_worst=$(printf '%s' "$ytseg" | awk '{print $2}')
+  else
+    yt=$(dl_retry "$T_YT" 20)
+    [ -z "$yt" ] && yt=$(dl_retry "$T_YT2" 20)
+    yt_worst=""
+  fi
+  [ "$quiet" = "0" ] && {
+    if [ -n "$yt" ]; then
+      ok "YouTube: ${yt} Mbps（可持续）"
+      [ -n "$yt_worst" ] && say "   最低窗口: ${yt_worst} Mbps   可看: $(quality "$yt" "$yt_worst")"
+    else
+      warn "YouTube: 失败（Google 线路不可达）"
+    fi
+  }
 
   [ "$quiet" = "0" ] && say "5/6 推特（Fastly CDN，4 路并发 + 单流参考）..."
-  # 记录值取 4 路并发合计：播放器是分段多连接下载，单流会被单连接限速/慢启动严重低估
-  # 先单流（顺带预热边缘缓存），再 4 路并发；反过来并发容易撞冷缓存
+  # v2.0：单流仅作“样本/耗时”记录与参考；历史值改用分段模拟的可持续速率，
+  # 因为播放器是“多连接 + 边下边播”，峰值再高也可能中途卡。
   fsline=$(fastly_speed)
-  fsp=$(fastly_parallel)
   if [ -n "$fsline" ]; then
     fs_single=$(printf '%s' "$fsline" | awk '{print $1}')
     fsmb=$(printf '%s' "$fsline" | awk '{print $2}')
@@ -432,24 +569,25 @@ run_once() {
   else
     fs_single=""; fsmb="-"; fss="-"
   fi
-  if [ -n "$fsp" ]; then
-    fs_agg=$(printf '%s' "$fsp" | awk '{print $1}')
+  if seg=$(seg_probe "$T_FL1" "$T_FL2" "$T_FL3" "$T_FL4"); then
+    fs_v=$(printf '%s' "$seg" | awk '{print $1}')
+    fs_worst=$(printf '%s' "$seg" | awk '{print $2}')
   else
-    fs_agg=""
+    # 退化方案：分段测速不可用时，回落到“单流 / 4 路并发取高值”
+    fsp=$(fastly_parallel)
+    fs_agg=$(printf '%s' "$fsp" | awk '{print $1}')
+    fs_v=$(awk -v a="$(num "$fs_single")" -v b="$(num "$fs_agg")" 'BEGIN{
+      v = (a > b ? a : b); if (v <= 0) exit 1; printf "%.2f", v }') || fs_v=""
+    fs_worst=""
   fi
-  # 记录值取“单流 / 4 路并发”中较高的一个：两者都是同一条链路的观测值，
-  # 单流会被单连接限速低估，并发偶尔会因冷缓存抖动，取高值更接近真实能力。
-  fs_v=$(awk -v a="$(num "$fs_single")" -v b="$(num "$fs_agg")" 'BEGIN{
-    v = (a > b ? a : b); if (v <= 0) exit 1; printf "%.2f", v }') || fs_v=""
   if [ "$quiet" = "0" ]; then
     if [ -n "$fs_v" ]; then
-      ok "推特CDN: ${fs_v} Mbps（取单流/并发较高值，看视频按此判断）"
-      [ -n "$fs_single" ] && say "   单流: ${fs_single} Mbps（样本 ${fsmb} MB / ${fss} 秒）"
-      [ -n "$fs_agg" ] && say "   4 路并发合计: ${fs_agg} Mbps（$(printf '%s' "$fsp" | awk '{print $2}') 条连接）"
-      if [ -n "$fs_single" ] && awk -v a="$fs_single" -v b="$(num "$fs_agg")" 'BEGIN{exit !(a<10 && b>=30)}'; then
-        warn "单连接偏慢但多连接正常 → 手机看视频用多连接，实际体验通常没问题"
+      ok "推特CDN: ${fs_v} Mbps（可持续速率，看视频按此判断）"
+      [ -n "$fs_worst" ] && say "   最低窗口: ${fs_worst} Mbps   可看: $(quality "$fs_v" "$fs_worst")"
+      [ -n "$fs_single" ] && say "   单流参考: ${fs_single} Mbps（样本 ${fsmb} MB / ${fss} 秒）"
+      if [ -n "$fs_worst" ] && awk -v w="$fs_worst" 'BEGIN{exit !(w<3)}'; then
+        warn "最低窗口 <3Mbps → 播放中可能短暂转圈（清晰度会自动降档）"
       fi
-      awk -v f="$fs_v" 'BEGIN{exit !(f<5)}' && warn "推特 <5Mbps，视频会明显缓冲"
     else
       warn "推特CDN: 失败（可能被墙/目标不可达）"
     fi
@@ -873,16 +1011,17 @@ menu() {
     say "   1) 立即测速（下载，含推特 CDN）"
     say "   2) 立即测速（下载 + 上传）"
     say "   3) 限速诊断（推荐，判断是否被官方限速）"
-    say "   4) 查看历史记录"
-    say "   5) 设置自动测速间隔（当前 ${INTERVAL} 分钟）"
-    say "   6) 开启 / 关闭 自动测速"
-    say "   7) 设置服务器位置（境内 / 境外）"
-    say "   8) 开启 / 关闭 上传测试"
-    say "   9) 清空历史记录"
-    say "  10) 查看当前状态"
-    say "  11) 开启 / 关闭 快捷命令 tcl（当前 $(shortcut_state)）"
-    say "  12) 检查并升级脚本"
-    say "  13) 卸载"
+    say "   4) 体验实测（推特/油管：卡不卡、能看多清晰）"
+    say "   5) 查看历史记录"
+    say "   6) 设置自动测速间隔（当前 ${INTERVAL} 分钟）"
+    say "   7) 开启 / 关闭 自动测速"
+    say "   8) 设置服务器位置（境内 / 境外）"
+    say "   9) 开启 / 关闭 上传测试"
+    say "  10) 清空历史记录"
+    say "  11) 查看当前状态"
+    say "  12) 开启 / 关闭 快捷命令 tcl（当前 $(shortcut_state)）"
+    say "  13) 检查并升级脚本"
+    say "  14) 卸载"
     say "   0) 退出"
     printf '\n请输入选项: '
     read -r c || { say ""; exit 0; }
@@ -890,15 +1029,16 @@ menu() {
       1) run_once 0 0 ;;
       2) run_once 0 1 ;;
       3) diag ;;
-      4) printf '查看最近几条? (默认 60): '; read -r n; show_history "${n:-60}" ;;
-      5) set_interval ;;
-      6) if cron_enabled; then remove_cron; else install_cron; fi ;;
-      7) set_mode ;;
-      8) toggle_upload ;;
-      9) clear_history ;;
-      10) status ;;
-      11) toggle_shortcut ;;
-      12) do_upgrade
+      4) exp_report ;;
+      5) printf '查看最近几条? (默认 60): '; read -r n; show_history "${n:-60}" ;;
+      6) set_interval ;;
+      7) if cron_enabled; then remove_cron; else install_cron; fi ;;
+      8) set_mode ;;
+      9) toggle_upload ;;
+      10) clear_history ;;
+      11) status ;;
+      12) toggle_shortcut ;;
+      13) do_upgrade
           # 升级成功后直接用新版本重启，避免仍留在旧菜单（旧进程内存里还是旧代码）
           if [ "${UPGRADED:-0}" = "1" ] && [ -x "$BIN" ]; then
             say ""
@@ -906,7 +1046,7 @@ menu() {
             sleep 1
             exec "$BIN"
           fi ;;
-      13) do_uninstall ;;
+      14) do_uninstall ;;
       0|q|Q) say "再见"; exit 0 ;;
       *) err "无效选项" ;;
     esac
@@ -923,6 +1063,7 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
   tclsnsm test            静默测速一次
   tclsnsm tick            到期判断后测速（cron 每分钟调用）
   tclsnsm diag            限速诊断（内网 / 公网 / 推特 CDN 对比）
+  tclsnsm exp             体验实测（推特/油管：卡不卡、能看多清晰）
   tclsnsm history [N]     查看最近 N 条记录（默认 60）
   tclsnsm status          查看配置与定时任务
   tclsnsm enable          开启自动测速
@@ -940,24 +1081,34 @@ tclsnsm v$VERSION — 腾讯云轻量服务器网速监控 / 限速检测
   腾讯镜像   $T_TX
   国内镜像   $T_CN
   Cloudflare $T_OS
-  YouTube    $T_YT
-  YouTube备用 $T_YT2
-  推特 CDN   $T_FASTLY
-  备用 CDN   $T_FASTLY2
+  YouTube    $T_GT1 ~ $T_GT4（4 个 Google CDN 目标，分段模拟）
+  推特 CDN   $T_FL1 ~ $T_FL4（4 个 Fastly 目标，分段模拟）
   上传       $T_UP
+
+体验型测速（v2.0 起的历史记录值）:
+  真实播放是“多连接 + 分段拉流 + 边下边播”，因此不再记录单次峰值，改为：
+    · 可持续速率：4 连接并发 × 4 个 2 秒窗口，取中位数
+    · 最低窗口  ：同上 4 个窗口里的最低值（决定会不会卡）
+    · 起播耗时  ：TTFB 与“首 1MB 耗时”（决定点开等多久）
+  历史表“推特”“YouTube”两列现在都是【可持续速率】。
+  想看完整指标用菜单 4（tclsnsm exp）。
 
 YouTube 测速说明:
   YouTube 视频地址(googlevideo.com)带签名, 无法直接固定 URL 下载,
-  因此改用 Google 官方下载 CDN(dl.google.com) 衡量"到 Google 的线路质量",
-  可近似代表油管视频缓冲能力。
+  因此改用 Google 官方下载 CDN(dl.google.com) 的 4 个大文件做分段模拟,
+  衡量“到 Google 的线路质量”，可近似代表油管视频缓冲能力。
+  注意：真实播放可能命中 Google 本地缓存(GGC)，实测偏慢时实际体验可能更好。
 
 推特测速说明:
-  目标固定为 fastly.jsdelivr.net（与 video.twimg.com 同属 Fastly，避免 jsDelivr 多 CDN 漂移）；
-  同时测“单流多轮累计”与“4 路并发合计”，记录进历史的是两者较高值：
-    · 单流常被单连接限速 / TCP 慢启动低估（可能只有 5Mbps，实际可跑几百 Mbps）
-    · 播放器是分段多连接下载，并发合计更接近真实看视频能力
-  样本/耗时两列来自单流测量，可判断该次读数是否可靠。
-  实测参考: 手机看 720p 约需 2~3Mbps，1080p 约需 5~8Mbps，4K 约需 20Mbps+。
+  目标固定为 fastly.jsdelivr.net（与 video.twimg.com 同属 Fastly 的
+  2a04:4e42::/32 anycast 网络，避免 jsDelivr 多 CDN 漂移）。
+  4 条连接必须用 4 个不同 URL，否则 Fastly 会合并回源(request collapsing)
+  导致合计假性极低。
+  单流测量仍保留，仅用于“样本/耗时”两列，判断读数是否可靠。
+
+清晰度换算（按最低窗口优先）:
+  ≥20Mbps 4K 流畅 | ≥7Mbps 1080p 流畅 | ≥3.5Mbps 最高720p
+  ≥1.8Mbps 最高480p | 更低 会频繁转圈
 
 判定规则:
   腾讯镜像 ≥100Mbps 且 公网 <2Mbps   → 公网被限速
@@ -980,6 +1131,7 @@ main() {
     enable)           load_conf; install_cron ;;
     disable)          load_conf; remove_cron ;;
     diag)             diag ;;
+    exp|experience)   exp_report ;;
     history)          load_conf; show_history "${2:-60}" ;;
     status)           status ;;
     install|--install) do_install ;;
