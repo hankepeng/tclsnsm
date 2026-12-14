@@ -30,7 +30,7 @@
 # 版本: 1.3.4
 # =============================================================================
 
-VERSION="2.4.1"
+VERSION="2.4.2"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -1411,14 +1411,13 @@ show_history() {
   grep -v '^#' "$HIST" | tail -n "$n" | LC_ALL=C awk -F'\t' -v b="$B" -v r="$R" '
     function dw(s,  t,a,c){ c=s; a=gsub(/[ -~]/,"",c); t=length(s); return a + 2*int((t-a)/3) }
     function pr(s,w,  k){ if(s=="") s="-"; k=w-dw(s); if(k<0) k=0; return s sprintf("%" k "s","") }
-    BEGIN{
-      printf "%s", b
-      # 「位置」列不再显示：同一台机器固定不变，占地方且无信息量（存储仍保留，兼容旧版本）
-      printf "%s\n", pr("时间",20) pr("腾讯",9) pr("国内",9) pr("节点去向",9) pr("节点回向",9) \
-                     pr("Cloudflare",11) pr("推特",8) pr("YouTube",9) \
-                     pr("上传",8) pr("样本",7) pr("耗时",7) "判定"
-      printf "%s", r
+    # 「位置」列不显示：同一台机器固定不变，占地方且无信息量（存储仍保留，兼容旧版本）
+    function hdr(){
+      return pr("时间",20) pr("腾讯",9) pr("国内",9) pr("节点去向",9) pr("节点回向",9) \
+             pr("Cloudflare",11) pr("推特",8) pr("YouTube",9) \
+             pr("上传",8) pr("样本",7) pr("耗时",7) "判定"
     }
+    BEGIN{ printf "%s%s\n%s", b, hdr(), r }
     {
       for(i=1;i<=13;i++) if($i=="") $i="-"
       # 存储顺序: 1时间 2位置(不显示) 3腾讯 4国内 5节点去向 6节点回向 7Cloudflare 8YouTube 9推特 10上传 11样本 12耗时 13判定
@@ -1426,7 +1425,9 @@ show_history() {
       printf "%s\n", pr($1,20) pr($3,9) pr($4,9) pr($5,9) pr($6,9) \
                      pr($7,11) pr($9,8) pr($8,9) \
                      pr($10,8) pr($11,7) pr($12,7) $13
-    }'
+    }
+    # 列表底部再打一排字段名，方便长列表看列头
+    END{ printf "%s%s\n%s", b, hdr(), r }'
   say ""
   grep -v '^#' "$HIST" | tail -n "$n" | awk -F'\t' '
     function isnum(x){return x ~ /^[0-9.]+$/}
