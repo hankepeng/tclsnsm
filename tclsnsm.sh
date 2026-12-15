@@ -27,10 +27,10 @@
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 1.3.4
+# 版本: 2.4.5
 # =============================================================================
 
-VERSION="2.4.3"
+VERSION="2.4.5"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -38,6 +38,7 @@ HIST="$LOG_DIR/history.tsv"
 NODES="$CONF_DIR/nodes.conf"     # 自定义节点(中转机/落地机) 列表
 LAST_DIR="/var/lib/tclsnsm"
 LASTFILE="$LAST_DIR/lastrun"
+LOCKFILE="$LAST_DIR/run.lock"
 BIN="/usr/local/bin/tclsnsm"
 TCL_BIN="/usr/local/bin/tcl"     # 快捷命令: tcl -> tclsnsm
 WORK="/var/tmp/tclsnsm"
@@ -45,6 +46,10 @@ WORK="/var/tmp/tclsnsm"
 # ---- 测速目标(可用环境变量覆盖) ----
 T_TX="${T_TX:-https://mirrors.cloud.tencent.com/ubuntu/ls-lR.gz}"
 T_CN="${T_CN:-https://mirrors.tuna.tsinghua.edu.cn/debian/ls-lR.gz}"
+# 国内公共镜像备用源：单一源会自身拥塞（实测同一时刻清华 61Mbps / 中科大 87Mbps / 华为 89Mbps），
+# 只用一个源会把“镜像源慢”误判成“公网慢”。这里多源取优，与 cake 项目探针的做法一致。
+T_CN2="${T_CN2:-https://mirrors.ustc.edu.cn/debian/ls-lR.gz}"
+T_CN3="${T_CN3:-https://mirrors.huaweicloud.com/debian/ls-lR.gz}"
 T_OS="${T_OS:-https://speed.cloudflare.com/__down?bytes=50000000}"
 T_YT="${T_YT:-https://dl.google.com/dl/android/studio/ide-zips/2023.3.1.18/android-studio-2023.3.1.18-linux.tar.gz}"
 T_YT2="${T_YT2:-https://dl.google.com/go/go1.21.5.linux-amd64.tar.gz}"
@@ -72,7 +77,9 @@ NODE_IPERF_PORT="${NODE_IPERF_PORT:-5201}"
 
 UA="Mozilla/5.0 (X11; Linux x86_64) tclsnsm/$VERSION"
 MIN_BYTES=80000          # 单目标最少字节, 低于视为失败
-FASTLY_MIN_SECS=3        # 推特测速最少累计时长, 低于则继续多下几轮(消除慢启动误差)
+FASTLY_MIN_SECS=8        # 推特测速最少累计时长(秒)。原为 3 秒太短：实测 Fastly 边缘
+                         # connect 0.26s + TTFB 1.4s，3 秒窗口里慢启动还没走完，会严重低估
+FASTLY_TMO=25            # 单轮 curl 上限(秒)。跑满即视为被超时截断，历史"耗时"列会带 * 标记
 
 # 时间统一按北京时区记录：部分服务器系统时区是 UTC(如香港/海外机)，
 # 不指定的话历史时间会比北京时间慢 8 小时，容易误判"什么时候测的"。
@@ -378,30 +385,52 @@ dl_retry() {
   return 1
 }
 
+# 多源取优：依次下载多个镜像，取最快的一次。
+# 目的：单一镜像源会自己拥塞（同一时刻清华 61Mbps、中科大 87Mbps、华为 89Mbps），
+# 只测一个源会把“源慢”当成“本机公网慢”。与 cake 项目的探针策略保持一致。
+dl_best() {  # url...
+  local u v best=""
+  for u in "$@"; do
+    [ -z "$u" ] && continue
+    v=$(dl_speed "$u" 20) || continue
+    if [ -z "$best" ]; then
+      best=$v
+    else
+      best=$(awk -v a="$best" -v b="$v" 'BEGIN{printf "%.2f", (b+0>a+0)?b:a}')
+    fi
+  done
+  [ -n "$best" ] && { printf '%s' "$best"; return 0; }
+  return 1
+}
+
 # 推特(Fastly): 多轮累计, 直到累计时长 >= FASTLY_MIN_SECS, 消除 TCP 慢启动误差
 # 输出 "Mbps 样本MB 耗时s"，失败返回 1
 _fastly_once() {
   local rounds=0 maxrounds=8 url out mb size tsec
-  local tot_b=0 tot_t=0
+  local tot_b=0 tot_t=0 hit_to=0 suffix=""
   while [ "$rounds" -lt "$maxrounds" ]; do
     rounds=$((rounds + 1))
-    if [ "$rounds" -eq 1 ] || [ "$rounds" -eq 2 ]; then url=$T_FASTLY; else url=$T_FASTLY; fi
-    out=$(dl_speed3 "$url" 25)
+    url=$T_FASTLY
+    out=$(dl_speed3 "$url" "$FASTLY_TMO")
     if [ -z "$out" ]; then
-      out=$(dl_speed3 "$T_FASTLY2" 25)
+      out=$(dl_speed3 "$T_FASTLY2" "$FASTLY_TMO")
     fi
     [ -z "$out" ] && break
     mb=$(printf '%s' "$out" | awk '{print $1}')
     size=$(printf '%s' "$out" | awk '{print $2}')
     tsec=$(printf '%s' "$out" | awk '{print $3}')
+    # 单轮跑满 --max-time 说明被超时截断，样本不完整。历史“耗时”列加 * 标记，
+    # 否则会和“真实下载耗时”混在一起，看起来像每次都恰好用了 25 秒。
+    awk -v t="$tsec" -v m="$FASTLY_TMO" 'BEGIN{exit !(t+0 >= m-0.5)}' && hit_to=1
     tot_b=$((tot_b + size))
     tot_t=$(awk -v a="$tot_t" -v b="$tsec" 'BEGIN{printf "%.3f", a+b}')
     awk -v t="$tot_t" -v need="$FASTLY_MIN_SECS" 'BEGIN{exit !(t+0 >= need+0)}' && break
   done
   [ "$tot_b" -lt "$MIN_BYTES" ] && return 1
-  awk -v b="$tot_b" -v t="$tot_t" 'BEGIN{
+  [ "$hit_to" = "1" ] && suffix="*"
+  awk -v b="$tot_b" -v t="$tot_t" -v s="$suffix" 'BEGIN{
     if (t+0 <= 0) exit 1;
-    printf "%.2f %.2f %.2f", b*8/1000000/t, b/1048576, t
+    printf "%.2f %.2f %.2f%s", b*8/1000000/t, b/1048576, t, s
   }'
 }
 
@@ -583,7 +612,20 @@ verdict() {
     printf '公网被限速(疑似腾讯云超额限速)'; return
   fi
   if [ "$fs" != "0" ] && awk -v f="$fs" 'BEGIN{exit !(f<5)}'; then
-    printf '到推特CDN很慢(刷推/视频会卡)'; return
+    # v2.4.5：推特慢的同时公网参照也低，说明不是推特单点问题，公网整体也在掉，
+    # 不能只报“推特慢”把其它异常吞掉（这是旧版历史记录区分度极低的原因）
+    if awk -v p="$pub" 'BEGIN{exit !(p+0<40)}'; then
+      printf '到推特CDN很慢且公网偏慢(公网%s)', "$pub"
+    else
+      printf '到推特CDN很慢(刷推/视频会卡)'
+    fi
+    return
+  fi
+  # Cloudflare 这个 anycast 目标会分钟级跌到 2~4Mbps（实测），国内镜像正常时单独报出来，
+  # 否则会被“推特慢”或“正常”盖住，看不到 Cloudflare 这一段已经坏了
+  if [ "$os" != "0" ] && awk -v o="$os" 'BEGIN{exit !(o+0<10)}' \
+     && awk -v c="$cn" 'BEGIN{exit !(c+0>=30)}'; then
+    printf 'Cloudflare目标异常(其余正常)'; return
   fi
   if awk -v p="$pub" 'BEGIN{exit !(p<2)}'; then
     printf '整体低速(链路异常)'; return
@@ -747,8 +789,14 @@ run_once() {
   tx=$(dl_retry "$T_TX" 25)
   [ "$quiet" = "0" ] && { [ -n "$tx" ] && ok "腾讯镜像: ${tx} Mbps" || warn "腾讯镜像: 失败"; }
 
-  [ "$quiet" = "0" ] && say "2/7 国内公共镜像..."
-  cn=$(dl_retry "$T_CN" 25)
+  [ "$quiet" = "0" ] && say "2/7 国内公共镜像（多源取优）..."
+  # 主源 + 备用源各测一次取最高值；两个都拉胯再补测第三个源
+  cn=$(dl_best "$T_CN" "$T_CN2")
+  if [ -z "$cn" ] || awk -v v="$cn" 'BEGIN{exit !(v+0<20)}'; then
+    if cn3=$(dl_speed "$T_CN3" 20); then
+      cn=$(awk -v a="${cn:-0}" -v b="$cn3" 'BEGIN{printf "%.2f", (b+0>a+0)?b:a}')
+    fi
+  fi
   [ "$quiet" = "0" ] && {
     if [ -n "$cn" ]; then
       ok "国内镜像: ${cn} Mbps"
@@ -1438,6 +1486,9 @@ show_history() {
       (t?sprintf("%.2f",ts/t):"-"), (c?sprintf("%.2f",cs/c):"-"),
       (n1?sprintf("%.2f",ns1/n1):"-"), (n2?sprintf("%.2f",ns2/n2):"-"),
       (o?sprintf("%.2f",os/o):"-"), (f?sprintf("%.2f",fs/f):"-"), (y?sprintf("%.2f",ys/y):"-")}'
+  say ""
+  say "  注: 「推特」列 = 4 连接分段可持续速率；「样本/耗时」= 单流累计样本，两者不是同一套测量，不能互相验算"
+  say "      耗时带 * 表示该轮跑满单轮上限被超时截断，样本不完整（不是真实下载耗时）"
 }
 
 clear_history() {
@@ -1497,6 +1548,32 @@ remove_cron() {
 
 cron_enabled() { crontab -l 2>/dev/null | grep -q 'tclsnsm'; }
 
+mark_lastrun() { mkdir -p "$LAST_DIR" 2>/dev/null; date +%s > "$LASTFILE" 2>/dev/null; }
+
+# 测速互斥锁：手动测速（菜单 1）与 cron 自动测速撞车时，两条测速会互相抢同一条带宽，
+# 把 120Mbps 的链路测成 0.1Mbps 写进历史，事后无法分辨是“链路坏了”还是“自己撞自己”。
+run_locked() {  # quiet
+  local quiet=${1:-0} rc
+  mkdir -p "$LAST_DIR" 2>/dev/null
+  if ! command -v flock >/dev/null 2>&1; then
+    run_once "$quiet"; return $?
+  fi
+  if ! mkdir -p "$LAST_DIR" 2>/dev/null || ! : > "$LOCKFILE" 2>/dev/null; then
+    run_once "$quiet"; return $?
+  fi
+  exec 9>"$LOCKFILE"
+  if ! flock -n 9; then
+    [ "$quiet" = "0" ] && warn "已有测速在进行中，本次跳过（避免并发互抢带宽导致数据失真）"
+    exec 9>&-
+    return 1
+  fi
+  run_once "$quiet"
+  rc=$?
+  flock -u 9 2>/dev/null
+  exec 9>&-
+  return $rc
+}
+
 tick() {
   load_conf
   local now last due
@@ -1507,9 +1584,11 @@ tick() {
   due=$((INTERVAL * 60))
   [ "$due" -lt 60 ] && due=60
   [ $((now - last)) -lt "$due" ] && return 0
-  echo "$now" > "$LASTFILE" 2>/dev/null
   need_curl || return 1
-  run_once 1 "$ENABLE_UPLOAD"
+  # v2.4.5：先抢锁，抢到才开始测速，成功后才写 lastrun。
+  # 旧版先写 lastrun 再测，一旦有别的测速在跑（手动测速），这一次就白记了账。
+  run_locked 1 || return 0
+  mark_lastrun
 }
 
 # ---------------- 诊断 ----------------
@@ -1522,7 +1601,7 @@ diag() {
   say ""
   local tx cn os yt fsline fs up v fsmb fss fsp fs_single fs_agg
   say "1/5 腾讯镜像（基线）..."; tx=$(dl_retry "$T_TX" 25)
-  say "2/5 国内公共镜像...";     cn=$(dl_retry "$T_CN" 25)
+  say "2/5 国内公共镜像（多源取优）..."; cn=$(dl_best "$T_CN" "$T_CN2")
   say "3/5 Cloudflare...";      os=$(dl_retry "$T_OS" 20)
   say "4/5 YouTube（Google CDN）..."; yt=$(dl_retry "$T_YT" 20); [ -z "$yt" ] && yt=$(dl_retry "$T_YT2" 20)
   say "5/5 推特 Fastly（4 路并发 + 单流参考）..."
@@ -1789,18 +1868,18 @@ menu() {
     say "   2) 查看历史记录"
     say "   3) 设置自动测速间隔"
     say "   4) 自动测速"
-    say "   5) 设置服务器位置"
+    say "   5) 位置设置"
     say "   6) 节点测试"
     say "   7) 清空历史记录"
     say "   8) 查看当前状态"
-    say "   9) 快捷命令 tcl"
-    say "  10) 检查并升级脚本"
+    say "   9) 快捷命令tcl"
+    say "  10) 脚本更新"
     say "  11) 卸载"
     say "   0) 退出"
     printf '\n请输入选项: '
     read -r c || { say ""; exit 0; }
     case "$c" in
-      1) run_once 0 ;;
+      1) if run_locked 0; then mark_lastrun; fi ;;
       2) printf '查看最近几条? (默认 60): '; read -r n; show_history "${n:-60}" ;;
       3) set_interval ;;
       4) if cron_enabled; then remove_cron; else install_cron; fi ;;
@@ -1925,7 +2004,7 @@ EOF
 main() {
   case "${1:-}" in
     ""|menu)          menu ;;
-    test)             need_curl || exit 1; run_once "${2:-1}" "$ENABLE_UPLOAD" ;;
+    test)             need_curl || exit 1; if run_locked "${2:-1}"; then mark_lastrun; fi ;;
     tick)             tick ;;
     enable)           load_conf; install_cron ;;
     disable)          load_conf; remove_cron ;;
