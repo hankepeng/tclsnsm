@@ -27,10 +27,10 @@
 #
 # 依赖: bash 4+, curl, awk, date, cron
 # 兼容: Debian 12 / Ubuntu 22.04+ / CentOS 7+
-# 版本: 2.4.5
+# 版本: 2.4.6
 # =============================================================================
 
-VERSION="2.4.5"
+VERSION="2.4.6"
 CONF_DIR="/etc/tclsnsm"
 CONF="$CONF_DIR/config"
 LOG_DIR="/var/log/tclsnsm"
@@ -1105,8 +1105,11 @@ node_del() {
 iperf_dir() {
   local ip=$1 port=$2 dir=$3 flag="" v
   command -v iperf3 >/dev/null 2>&1 || { printf '%s' "-"; return 1; }
+  # 先做 2 秒 TCP 探测：对端不可达/端口关闭时直接跳过，避免对死节点启动 iperf3
+  timeout 2 bash -c "echo > /dev/tcp/$ip/$port" 2>/dev/null || { printf '%s' "-"; return 1; }
   [ "$dir" = "rev" ] && flag="-R"
-  v=$(iperf3 -c "$ip" -p "$port" -t 3 -P 4 -O 1 -f m $flag --connect-timeout 3000 2>/dev/null \
+  # 必须加硬超时：iperf3 在 -R/-P 且对端异常时可能不退出并持续空转占满 CPU
+  v=$(timeout -k 3 15 iperf3 -c "$ip" -p "$port" -t 3 -P 4 -O 1 -f m $flag --connect-timeout 3000 2>/dev/null \
       | awk '/SUM/ && /receiver/ { for(i=1;i<=NF;i++) if($i=="Mbits/sec") v=$(i-1) } END{print v}')
   case "$v" in ''|*[!0-9.]*) printf '%s' "-" ;; *) printf '%s' "$v" ;; esac
 }
